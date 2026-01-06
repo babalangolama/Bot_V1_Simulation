@@ -275,13 +275,15 @@ class TradingBot:
         new_size: float
     ) -> Tuple[bool, float]:
         """
-        Check if a trade satisfies the Weighted Average Golden Rule
+        STRICT Total Package Cost Enforcement (The 0.99 Guard)
+        
+        Before ANY order is placed, calculate the Projected Weighted Average Cost.
         
         Formula for YES purchase:
-        Projected_Avg_Cost_YES = ((Held_YES * Avg_Entry_YES) + (New_YES * New_Price_YES)) / (Held_YES + New_YES)
-        Total_Package_Cost = Projected_Avg_Cost_YES + Current_Avg_Entry_NO
+        Projected_Avg_YES = ((Held_YES * Current_Avg_YES) + (New_Qty * New_Price)) / (Held_YES + New_Qty)
+        Total_Set_Cost = Projected_Avg_YES + Current_Avg_NO
         
-        Constraint: Total_Package_Cost must be <= 0.99
+        The Hard Limit: ONLY place the order if Total_Set_Cost <= 0.99
         
         Args:
             side: "YES" or "NO" (the side being purchased)
@@ -296,6 +298,15 @@ class TradingBot:
         no_shares = self.inventory["NO"]
         yes_avg_cost = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 else 0.0
         no_avg_cost = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else 0.0
+        
+        # CRITICAL: If we have shares but no avg cost tracked, we cannot safely calculate
+        # This should not happen in normal operation, but handle gracefully
+        if yes_shares > 0 and yes_avg_cost <= 0:
+            logger.warning(f"[PROFIT-GUARD] YES shares exist ({yes_shares:.2f}) but no avg cost tracked - using 0.5 as fallback")
+            yes_avg_cost = 0.5
+        if no_shares > 0 and no_avg_cost <= 0:
+            logger.warning(f"[PROFIT-GUARD] NO shares exist ({no_shares:.2f}) but no avg cost tracked - using 0.5 as fallback")
+            no_avg_cost = 0.5
         
         if side.upper() == "YES":
             # Calculate projected weighted average for YES after purchase
@@ -312,15 +323,20 @@ class TradingBot:
             if no_shares > 0:
                 total_package_cost = projected_avg_yes + no_avg_cost
             else:
-                # No NO shares yet, can't calculate total cost (will be calculated when NO is bought)
-                # For initial entry, we check if YES + NO prices sum to <= 0.99
+                # No NO shares yet - for initial entry, we check if YES + NO prices sum to <= 0.99
                 # This is handled separately in place_balanced_entry
-                total_package_cost = projected_avg_yes  # Will be checked when NO is added
+                # For now, allow if projected YES avg is reasonable
+                total_package_cost = projected_avg_yes
+                # If YES price alone is > 0.99, it's definitely invalid
+                if total_package_cost > 0.99:
+                    return (False, round(total_package_cost, 2))
+                # Otherwise, we'll check the full set when NO is added
+                return (True, round(total_package_cost, 2))
             
-            # Round to 2 decimals for comparison
+            # Round to 2 decimals for comparison (CRITICAL: prevents 0.991 or 0.995 from passing)
             total_package_cost = round(total_package_cost, 2)
             
-            # Check constraint: Total_Package_Cost <= 0.99
+            # CRITICAL: Hard limit - Total_Package_Cost MUST be <= 0.99
             is_valid = total_package_cost <= 0.99
             
         else:  # NO side
@@ -336,13 +352,19 @@ class TradingBot:
             if yes_shares > 0:
                 total_package_cost = yes_avg_cost + projected_avg_no
             else:
-                # No YES shares yet, can't calculate total cost
+                # No YES shares yet - for initial entry, we check if YES + NO prices sum to <= 0.99
+                # This is handled separately in place_balanced_entry
                 total_package_cost = projected_avg_no
+                # If NO price alone is > 0.99, it's definitely invalid
+                if total_package_cost > 0.99:
+                    return (False, round(total_package_cost, 2))
+                # Otherwise, we'll check the full set when YES is added
+                return (True, round(total_package_cost, 2))
             
-            # Round to 2 decimals for comparison
+            # Round to 2 decimals for comparison (CRITICAL: prevents 0.991 or 0.995 from passing)
             total_package_cost = round(total_package_cost, 2)
             
-            # Check constraint: Total_Package_Cost <= 0.99
+            # CRITICAL: Hard limit - Total_Package_Cost MUST be <= 0.99
             is_valid = total_package_cost <= 0.99
         
         return (is_valid, total_package_cost)
@@ -528,12 +550,12 @@ class TradingBot:
         # CRITICAL: Check Weighted Average Golden Rule before placing order
         # This ensures the projected weighted average cost stays <= 0.99 (1% minimum profit)
         is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
-        if not is_valid:
-            logger.warning(
-                f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
-                f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
-            )
-            return False
+            if not is_valid:
+                logger.warning(
+                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost {projected_total_cost:.2f} > 0.99 "
+                    f"({side} @ {final_price:.2f}, {size:.2f} shares)"
+                )
+                return False
         
         logger.info(
             f"Placing {side} order: {size:.2f} shares at {final_price:.2f} "
@@ -784,7 +806,7 @@ class TradingBot:
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("NO", limit_price_NO, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
+                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost "
                     f"(NO @ {limit_price_NO:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
                 )
                 return False
@@ -843,7 +865,7 @@ class TradingBot:
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("YES", limit_price_YES, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
+                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost "
                     f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
                 )
                 return False

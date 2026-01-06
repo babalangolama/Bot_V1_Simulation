@@ -403,17 +403,16 @@ class MarketClient:
     
     def get_balances(self) -> Dict[str, float]:
         """
-        Get current token balances (deprecated - use get_collateral_balance instead)
+        Get current token balances (deprecated - use get_token_balance for specific tokens instead)
+        
+        This method is kept for backward compatibility but should not be used.
+        Use get_token_balance(token_id) for specific token balances via Web3.
         
         Returns:
-            Dictionary mapping token addresses to balances
+            Empty dictionary (method deprecated)
         """
-        try:
-            balances = self.client.get_balances()
-            return balances
-        except Exception as e:
-            logger.error(f"Error fetching balances: {e}")
-            return {}
+        logger.warning("get_balances() is deprecated - use get_token_balance(token_id) instead")
+        return {}
     
     def get_token_balance(self, token_id: str) -> float:
         """
@@ -484,6 +483,11 @@ class MarketClient:
             Collateral balance as float, or 0.0 if error
         """
         try:
+            # CRITICAL: Ensure client is initialized before calling
+            if not hasattr(self, 'client') or self.client is None:
+                logger.error("ClobClient not initialized - cannot fetch collateral balance")
+                return 0.0
+            
             # Polymarket CLOB SDK uses get_balance_allowance for collateral
             # This returns the available collateral balance
             balance_info = self.client.get_balance_allowance()
@@ -492,17 +496,15 @@ class MarketClient:
                 balance = balance_info.get("balance") or balance_info.get("available") or balance_info.get("amount", 0.0)
                 return float(balance)
             return 0.0
+        except AttributeError as e:
+            # Handle signature_type or other attribute errors
+            if 'signature_type' in str(e) or 'NoneType' in str(e):
+                logger.error(f"ClobClient not properly initialized: {e}")
+            else:
+                logger.error(f"Error fetching collateral balance (AttributeError): {e}")
+            return 0.0
         except Exception as e:
             logger.error(f"Error fetching collateral balance: {e}")
-            # Fallback to get_balances() if available
-            try:
-                balances = self.get_balances()
-                # Look for USDC balance
-                for key, value in balances.items():
-                    if "usdc" in key.lower() or "usd" in key.lower():
-                        return float(value)
-            except:
-                pass
             return 0.0
     
     def get_market_info(self, market_id: str) -> Optional[Dict]:
@@ -986,11 +988,8 @@ class MarketClient:
             logger.error(f"Error fetching USDC balance: {e}")
             # Fallback: try to get from ClobClient balances
             try:
-                balances = self.get_balances()
-                # Look for USDC in balances (might be under different key)
-                for key, value in balances.items():
-                    if "usdc" in key.lower() or "usd" in key.lower():
-                        return float(value)
+                # Removed get_balances() fallback - use Web3 for token balances instead
+                pass
             except:
                 pass
             
