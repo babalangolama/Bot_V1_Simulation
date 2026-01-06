@@ -1,18 +1,18 @@
 """
 Main execution loop for the Inventory-Aware Market Maker Bot
+Implements "Legging-In" Golden Rule Strategy
 """
 import logging
 import time
 import sys
-from typing import Optional, Dict
+from typing import Optional, Dict, Tuple
 from market_client import MarketClient
-from strategy import Strategy
 from market_scanner import MarketScanner
 from config import (
     STRATEGY_LOOP_INTERVAL_SECONDS,
-    SCANNER_INTERVAL_SECONDS,
-    MIN_MINUTES_TO_EXPIRY,
-    LOG_LEVEL
+    LOG_LEVEL,
+    MIN_ORDER_SIZE_USD,
+    MAX_ORDER_SIZE_USD
 )
 
 logging.basicConfig(
@@ -23,411 +23,360 @@ logger = logging.getLogger(__name__)
 
 
 class TradingBot:
-    """Main bot class that orchestrates the trading strategy"""
+    """Main bot class implementing Legging-In Golden Rule Strategy"""
     
     def __init__(self):
-        """Initialize the trading bot without requiring a market_id"""
+        """Initialize the trading bot"""
         self.market_client = None
         self.scanner = None
-        self.strategy = None
         self.running = False
         self.current_market = None
-        self.current_market_id = None  # Base market ID
         self.yes_token_id = None
         self.no_token_id = None
-        self.last_scanner_check = 0
-        self.close_only_mode = False  # Flag for close-only mode when market expiring soon
+        self.market_id = None
+        
+        # Inventory tracking (YES and NO shares)
+        self.inventory = {
+            "YES": 0.0,
+            "NO": 0.0
+        }
+        
+        # Average entry costs
+        self.entry_costs = {
+            "YES": 0.0,
+            "NO": 0.0
+        }
         
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
             self.scanner = MarketScanner(self.market_client)
-            logger.info("TradingBot initialized (market will be selected automatically)")
+            logger.info("TradingBot initialized successfully")
         except Exception as e:
             logger.error(f"Failed to initialize TradingBot: {e}")
             raise
     
-    def has_active_position(self) -> bool:
+    def find_and_setup_market(self) -> bool:
         """
-        Check if bot has an active position (any shares)
+        Find a live BTC 15-minute market and set it up
         
         Returns:
-            True if holding any shares, False otherwise
+            True if market found and setup successful, False otherwise
         """
-        if not self.strategy:
+        logger.info("Searching for live BTC 15-minute market...")
+        market = self.scanner.find_live_btc_market()
+        
+        if not market:
+            logger.warning("No live BTC 15-minute market found")
             return False
         
-        total_shares = self.strategy.inventory["YES"] + self.strategy.inventory["NO"]
-        return total_shares > 0.01  # Small threshold to account for rounding
-    
-    def switch_market(self, market: Dict) -> bool:
-        """
-        Switch to a new market
+        # Map the returned dictionary keys
+        self.yes_token_id = market.get("yes_token_id")
+        self.no_token_id = market.get("no_token_id")
+        self.market_id = market.get("id")
+        self.current_market = market
         
-        Args:
-            market: Market dictionary from scanner
-            
-        Returns:
-            True if switch successful, False otherwise
-        """
-        try:
-            # Get token IDs from market
-            yes_token_id, no_token_id = self.scanner.get_market_token_ids(market)
-            
-            if not yes_token_id or not no_token_id:
-                logger.error("Could not extract token IDs from market")
-                return False
-            
-            market_id = market.get("id") or market.get("market_id") or yes_token_id
-            
-            logger.info(f"Switching to market: {market_id}")
-            logger.info(f"YES token: {yes_token_id}, NO token: {no_token_id}")
-            
-            # Initialize strategy with YES token ID (we'll handle both sides)
-            # Note: Strategy currently uses a single market_id, but we track both sides
-            # For now, we'll use the YES token ID as the primary identifier
-            self.strategy = Strategy(self.market_client, yes_token_id)
-            
-            # Set token IDs for portfolio calculations
-            self.strategy.set_token_ids(yes_token_id, no_token_id)
-            
-            # Store market info
-            self.current_market = market
-            self.current_market_id = market_id
-            self.yes_token_id = yes_token_id
-            self.no_token_id = no_token_id
-            
-            logger.info("Market switch successful")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error switching market: {e}", exc_info=True)
+        if not self.yes_token_id or not self.no_token_id:
+            logger.error("Market missing token IDs")
             return False
+        
+        logger.info(f"Market setup complete:")
+        logger.info(f"  Market ID: {self.market_id}")
+        logger.info(f"  YES Token: {self.yes_token_id}")
+        logger.info(f"  NO Token: {self.no_token_id}")
+        
+        return True
     
-    def get_entry_price(self, side: str, urgent_rebalance: bool) -> Optional[float]:
+    def get_market_prices(self) -> Optional[Tuple[float, float]]:
         """
-        Determine entry price based on strategy logic
-        
-        Args:
-            side: "YES" or "NO"
-            urgent_rebalance: Whether urgent rebalancing is needed
-            
-        Returns:
-            Entry price or None if no valid price
-        """
-        # Use appropriate token ID based on side
-        token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
-        
-        if not token_id:
-            logger.error(f"No token ID available for side: {side}")
-            return None
-        
-        best_bid_ask = self.market_client.get_best_bid_ask(token_id)
-        if not best_bid_ask:
-            logger.warning(f"Could not fetch orderbook for {side}")
-            return None
-        
-        best_bid_price, best_bid_size, best_ask_price, best_ask_size = best_bid_ask
-        
-        # Strategy: Join the Best Bid (unless urgent rebalance)
-        if urgent_rebalance:
-            # Cross the spread and take the Best Ask
-            entry_price = best_ask_price
-            logger.info(f"Urgent rebalance: crossing spread to {entry_price:.4f}")
-        else:
-            # Join the Best Bid
-            entry_price = best_bid_price
-            logger.info(f"Normal entry: joining bid at {entry_price:.4f}")
-        
-        return entry_price
-    
-    def check_market_expiry(self) -> bool:
-        """
-        Check if current market is expiring soon (< 3 minutes)
-        Enters close-only mode and cancels open orders
+        Get best bid prices for both YES and NO tokens
         
         Returns:
-            True if entered close-only mode or switched market, False otherwise
+            Tuple of (best_bid_YES, best_bid_NO) or None if error
+        """
+        if not self.yes_token_id or not self.no_token_id:
+            return None
+        
+        yes_bid_ask = self.market_client.get_best_bid_ask(self.yes_token_id)
+        no_bid_ask = self.market_client.get_best_bid_ask(self.no_token_id)
+        
+        if not yes_bid_ask or not no_bid_ask:
+            return None
+        
+        best_bid_YES = yes_bid_ask[0]  # best_bid_price
+        best_bid_NO = no_bid_ask[0]    # best_bid_price
+        
+        return (best_bid_YES, best_bid_NO)
+    
+    def get_time_remaining_seconds(self) -> Optional[float]:
+        """
+        Get time remaining until market ends in seconds
+        
+        Returns:
+            Time remaining in seconds, or None if cannot determine
         """
         if not self.current_market:
-            return False
+            return None
         
-        # Check if market is expiring soon (< 3 minutes)
-        if self.scanner.is_market_expiring_soon(self.current_market):
-            time_remaining = self.scanner.get_time_remaining_minutes(self.current_market)
-            
-            if not self.close_only_mode:
-                logger.warning(
-                    f"Market expiring in {time_remaining:.1f} minutes (< {MIN_MINUTES_TO_EXPIRY} mins) - "
-                    f"Entering CLOSE ONLY mode - PANIC CANCELING ALL ORDERS"
-                )
-                self.close_only_mode = True
-                
-                # IMMEDIATE PANIC CANCEL: Cancel all open limit orders
-                if self.yes_token_id and self.no_token_id:
-                    canceled_count = self.market_client.cancel_all_orders(
-                        [self.yes_token_id, self.no_token_id]
-                    )
-                    logger.warning(f"PANIC CANCEL complete: {canceled_count} orders canceled")
-                else:
-                    logger.error("Cannot cancel orders: missing token IDs")
-            
-            # If inventory is clear, try to switch to next market
-            if not self.has_active_position():
-                logger.info("Inventory clear - switching to next BTC 15-min market")
-                best_market = self.scanner.get_best_btc_market()
-                if best_market:
-                    new_market_id = best_market.get("id") or best_market.get("market_id")
-                    if new_market_id != self.current_market_id:
-                        self.close_only_mode = False  # Reset flag for new market
-                        return self.switch_market(best_market)
-                    else:
-                        logger.info("Next market is the same - staying put")
-                else:
-                    logger.warning("No next BTC market found - waiting...")
-            else:
-                # In close-only mode, aggressively try to merge/sell inventory
-                logger.info(
-                    f"Close-only mode: Attempting to exit position - "
-                    f"YES={self.strategy.inventory['YES']:.2f}, "
-                    f"NO={self.strategy.inventory['NO']:.2f}"
-                )
-        else:
-            # Market has more than 3 minutes left - exit close-only mode if we were in it
-            if self.close_only_mode:
-                logger.info("Market has > 3 minutes remaining - exiting close-only mode")
-                self.close_only_mode = False
+        time_remaining_minutes = self.scanner.get_time_remaining_minutes(self.current_market)
+        if time_remaining_minutes is None:
+            return None
         
-        return False
+        return time_remaining_minutes * 60.0
     
-    
-    def attempt_inventory_exit(self) -> bool:
+    def should_stop_trading(self) -> bool:
         """
-        Aggressively attempt to merge/sell inventory in close-only mode
+        Check if we should stop placing new orders (60 seconds before market ends)
         
         Returns:
-            True if exit attempt was made, False otherwise
+            True if should stop, False otherwise
         """
-        if not self.strategy or not self.yes_token_id or not self.no_token_id:
+        time_remaining = self.get_time_remaining_seconds()
+        if time_remaining is None:
             return False
         
-        yes_shares = self.strategy.inventory["YES"]
-        no_shares = self.strategy.inventory["NO"]
-        
-        # If we have both YES and NO shares, merge them (YES + NO = 1.0 = $1.00)
-        min_shares = min(yes_shares, no_shares)
-        
-        if min_shares > 0.01:  # Have at least some complete sets
-            logger.info(
-                f"Close-only mode: Merging {min_shares:.2f} complete sets "
-                f"(YES + NO = $1.00 each)"
-            )
-            
-            # Actually merge positions by selling complete sets
-            success = self.market_client.merge_positions(
-                self.yes_token_id,
-                self.no_token_id,
-                min_shares
-            )
-            
-            if success:
-                # Update inventory after successful merge
-                self.strategy.inventory["YES"] -= min_shares
-                self.strategy.inventory["NO"] -= min_shares
-                logger.info(
-                    f"Inventory after merge: YES={self.strategy.inventory['YES']:.2f}, "
-                    f"NO={self.strategy.inventory['NO']:.2f}"
-                )
-                return True
-        
-        # If imbalanced, try to buy the missing side to complete sets
-        if yes_shares > no_shares:
-            missing = yes_shares - no_shares
-            logger.info(f"Close-only mode: Need {missing:.2f} NO shares to complete sets")
-            # Try to buy NO at market price
-            return self.place_emergency_order("NO", missing)
-        elif no_shares > yes_shares:
-            missing = no_shares - yes_shares
-            logger.info(f"Close-only mode: Need {missing:.2f} YES shares to complete sets")
-            # Try to buy YES at market price
-            return self.place_emergency_order("YES", missing)
-        
-        return False
+        return time_remaining <= 60.0  # Stop 60 seconds before end
     
-    def place_emergency_order(self, side: str, quantity: float) -> bool:
+    def calculate_limit_prices(self, best_bid_YES: float, best_bid_NO: float) -> Tuple[float, float]:
         """
-        Place an emergency market order to complete sets in close-only mode
+        Calculate limit prices using the Golden Rule
+        
+        Target Sum: 0.99 (1% profit margin)
+        - limit_price_YES = best_bid_YES
+        - limit_price_NO = 0.99 - limit_price_YES
         
         Args:
-            side: "YES" or "NO"
-            quantity: Number of shares to buy
+            best_bid_YES: Best bid price for YES token
+            best_bid_NO: Best bid price for NO token
+            
+        Returns:
+            Tuple of (limit_price_YES, limit_price_NO)
+        """
+        limit_price_YES = best_bid_YES
+        limit_price_NO = 0.99 - limit_price_YES
+        
+        return (limit_price_YES, limit_price_NO)
+    
+    def place_balanced_entry(self, limit_price_YES: float, limit_price_NO: float) -> bool:
+        """
+        Place balanced entry when inventory is 0-0
+        Place limit buy for the higher-priced side first
+        
+        Args:
+            limit_price_YES: Limit price for YES token
+            limit_price_NO: Limit price for NO token
             
         Returns:
             True if order placed, False otherwise
         """
-        try:
-            token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
-            if not token_id:
-                return False
-            
-            # Get best ask price (we need to cross the spread)
-            best_bid_ask = self.market_client.get_best_bid_ask(token_id)
-            if not best_bid_ask:
-                return False
-            
-            _, _, best_ask_price, _ = best_bid_ask
-            
-            # Place market order at ask price
-            result = self.market_client.place_limit_order(
-                token_id,
-                "BUY",
-                best_ask_price,
-                quantity
-            )
-            
-            if result:
-                self.strategy.update_inventory(side, quantity, best_ask_price)
-                logger.info(f"Emergency order placed: {side} {quantity:.2f} shares at {best_ask_price:.4f}")
-                return True
-            
-            return False
-        except Exception as e:
-            logger.error(f"Error placing emergency order: {e}")
+        # Determine which side is higher priced
+        if limit_price_YES >= limit_price_NO:
+            # YES is higher or equal - buy YES first
+            side = "YES"
+            token_id = self.yes_token_id
+            price = limit_price_YES
+        else:
+            # NO is higher - buy NO first
+            side = "NO"
+            token_id = self.no_token_id
+            price = limit_price_NO
+        
+        # Calculate order size (random between MIN and MAX USD)
+        import random
+        order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
+        order_size_shares = order_size_usd / price
+        
+        logger.info(f"Balanced Entry: Placing limit buy for {side} at {price:.4f} ({order_size_shares:.2f} shares)")
+        
+        result = self.market_client.place_limit_order(
+            token_id,
+            "BUY",
+            price,
+            order_size_shares
+        )
+        
+        if result:
+            # Update inventory and entry cost
+            self.inventory[side] += order_size_shares
+            self.entry_costs[side] = price
+            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f}")
+            return True
+        else:
+            logger.error(f"✗ Order failed: {side}")
             return False
     
-    def check_and_update_market(self) -> bool:
+    def place_rebalancing_order(self, limit_price_YES: float, limit_price_NO: float) -> bool:
         """
-        Check if we should update the market (every 30 seconds for BTC 15-min markets)
-        Also checks for market expiry and enters close-only mode
+        Place rebalancing order when we hold one side (Legging-In)
         
+        If we hold YES:
+        - Calculate Max_Price_NO = 0.99 - Entry_Cost_YES
+        - Place Limit Buy for NO at min(best_bid_NO, Max_Price_NO)
+        
+        If we hold NO:
+        - Calculate Max_Price_YES = 0.99 - Entry_Cost_NO
+        - Place Limit Buy for YES at min(best_bid_YES, Max_Price_YES)
+        
+        NEVER buy if sum of prices exceeds 1.00
+        
+        Args:
+            limit_price_YES: Limit price for YES token
+            limit_price_NO: Limit price for NO token
+            
         Returns:
-            True if market was updated, False otherwise
+            True if order placed, False otherwise
         """
-        now = time.time()
-        time_since_last_check = now - self.last_scanner_check
+        yes_shares = self.inventory["YES"]
+        no_shares = self.inventory["NO"]
         
-        # First, check if current market is expiring soon (priority check)
-        if self.current_market:
-            if self.check_market_expiry():
-                self.last_scanner_check = now
-                return True
-        
-        # Check every SCANNER_INTERVAL_SECONDS (30 seconds)
-        if time_since_last_check < SCANNER_INTERVAL_SECONDS:
-            return False
-        
-        # Don't switch if we have an active position (unless market is expiring)
-        if self.has_active_position():
-            logger.debug(
-                f"Skipping market switch - active position detected: "
-                f"YES={self.strategy.inventory['YES']:.2f}, "
-                f"NO={self.strategy.inventory['NO']:.2f}"
-            )
-            self.last_scanner_check = now  # Update timestamp to avoid constant checks
-            return False
-        
-        logger.info("Scanning for new BTC 15-minute markets...")
-        best_market = self.scanner.get_best_btc_market()
-        
-        if not best_market:
-            logger.warning("No suitable BTC 15-minute markets found")
-            self.last_scanner_check = now
-            return False
-        
-        # Check if it's a different market
-        new_market_id = best_market.get("id") or best_market.get("market_id")
-        if new_market_id == self.current_market_id:
-            logger.debug("Best market is the same as current market")
-            self.last_scanner_check = now
-            return False
-        
-        # Switch to new market
-        logger.info(f"Found new BTC 15-min market: {new_market_id}")
-        success = self.switch_market(best_market)
-        self.last_scanner_check = now
-        return success
-    
-    def execute_trading_cycle(self):
-        """Execute one cycle of the trading strategy"""
-        try:
-            # Ensure we have a market selected
-            if not self.strategy or not self.current_market:
-                logger.warning("No market selected - attempting to find BTC 15-min market...")
-                best_market = self.scanner.get_best_btc_market()
-                if best_market:
-                    self.switch_market(best_market)
-                    self.last_scanner_check = time.time()
-                else:
-                    logger.error("No BTC 15-minute markets available")
-                    return
+        if yes_shares > 0.01 and no_shares < 0.01:
+            # We hold YES - need to buy NO
+            entry_cost_YES = self.entry_costs["YES"]
+            max_price_NO = 0.99 - entry_cost_YES
             
-            # Check if in close-only mode (market expiring < 3 mins)
-            if self.close_only_mode:
-                logger.debug("Close-only mode active - attempting to exit inventory")
-                self.attempt_inventory_exit()
-                return  # Don't open new positions in close-only mode
+            # Use the minimum of best_bid_NO and max_price_NO
+            limit_price_NO = min(limit_price_NO, max_price_NO)
             
-            # Check for leg risk
-            if self.strategy.check_legging_risk():
-                logger.error("Leg risk detected - liquidating position")
-                # TODO: Implement stop-loss liquidation
-                # For now, we'll skip trading
-                return
-            
-            # Determine which side to trade
-            side = self.strategy.determine_trade_side()
-            if side is None:
-                # Balanced inventory - could trade either side
-                # For simplicity, we'll skip when perfectly balanced
-                logger.debug("Inventory balanced - skipping trade")
-                return
-            
-            # Check inventory imbalance
-            urgent_rebalance = self.strategy.should_urgent_rebalance()
-            
-            # Get entry price
-            entry_price = self.get_entry_price(side, urgent_rebalance)
-            if entry_price is None:
-                logger.warning("Could not determine entry price")
-                return
+            # Safety check: Never buy if sum exceeds 1.00
+            if entry_cost_YES + limit_price_NO > 1.00:
+                logger.warning(
+                    f"Rebalancing blocked: YES cost {entry_cost_YES:.4f} + NO price {limit_price_NO:.4f} = "
+                    f"{entry_cost_YES + limit_price_NO:.4f} > 1.00"
+                )
+                return False
             
             # Calculate order size
-            order_size_shares = self.strategy.get_order_size_shares(entry_price)
+            import random
+            order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
+            order_size_shares = order_size_usd / limit_price_NO
             
-            if order_size_shares < 0.0001:
-                logger.warning(f"Order size too small: {order_size_shares}")
-                return
-            
-            # Check if we should execute based on pricing model
-            if not self.strategy.should_execute_trade(side, entry_price, order_size_shares):
-                logger.info(f"Trade rejected by pricing model: {side} at {entry_price:.4f}")
-                return
-            
-            # Get appropriate token ID for the side
-            token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
-            
-            # Place order
             logger.info(
-                f"Placing order: {side} {order_size_shares:.2f} shares at {entry_price:.4f}"
+                f"Rebalancing (Legging-In): We hold {yes_shares:.2f} YES at {entry_cost_YES:.4f}, "
+                f"buying NO at {limit_price_NO:.4f} ({order_size_shares:.2f} shares)"
             )
             
             result = self.market_client.place_limit_order(
-                token_id,
+                self.no_token_id,
                 "BUY",
-                entry_price,
+                limit_price_NO,
                 order_size_shares
             )
             
             if result:
-                # Update inventory
-                self.strategy.update_inventory(side, order_size_shares, entry_price)
-                logger.info(
-                    f"Order executed successfully. "
-                    f"Inventory: YES={self.strategy.inventory['YES']:.2f}, "
-                    f"NO={self.strategy.inventory['NO']:.2f}"
-                )
+                self.inventory["NO"] += order_size_shares
+                self.entry_costs["NO"] = limit_price_NO
+                logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f}")
+                return True
             else:
-                logger.error("Order execution failed")
+                logger.error("✗ Rebalancing order failed")
+                return False
+        
+        elif no_shares > 0.01 and yes_shares < 0.01:
+            # We hold NO - need to buy YES
+            entry_cost_NO = self.entry_costs["NO"]
+            max_price_YES = 0.99 - entry_cost_NO
+            
+            # Use the minimum of best_bid_YES and max_price_YES
+            limit_price_YES = min(limit_price_YES, max_price_YES)
+            
+            # Safety check: Never buy if sum exceeds 1.00
+            if entry_cost_NO + limit_price_YES > 1.00:
+                logger.warning(
+                    f"Rebalancing blocked: NO cost {entry_cost_NO:.4f} + YES price {limit_price_YES:.4f} = "
+                    f"{entry_cost_NO + limit_price_YES:.4f} > 1.00"
+                )
+                return False
+            
+            # Calculate order size
+            import random
+            order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
+            order_size_shares = order_size_usd / limit_price_YES
+            
+            logger.info(
+                f"Rebalancing (Legging-In): We hold {no_shares:.2f} NO at {entry_cost_NO:.4f}, "
+                f"buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
+            )
+            
+            result = self.market_client.place_limit_order(
+                self.yes_token_id,
+                "BUY",
+                limit_price_YES,
+                order_size_shares
+            )
+            
+            if result:
+                self.inventory["YES"] += order_size_shares
+                self.entry_costs["YES"] = limit_price_YES
+                logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f}")
+                return True
+            else:
+                logger.error("✗ Rebalancing order failed")
+                return False
+        
+        # Already balanced or no inventory
+        return False
+    
+    def execute_trading_cycle(self):
+        """Execute one cycle of the Golden Rule strategy"""
+        try:
+            # Check for open orders - if any exist, wait and skip
+            open_orders = self.market_client.get_open_orders()
+            if open_orders:
+                logger.info(f"Open orders detected ({len(open_orders)} orders) - waiting 5 seconds...")
+                time.sleep(5)
+                return  # No order stacking
+            
+            # Ensure we have a market
+            if not self.current_market or not self.yes_token_id or not self.no_token_id:
+                logger.warning("No market selected - attempting to find one...")
+                if not self.find_and_setup_market():
+                    logger.error("Could not find market - waiting 30 seconds...")
+                    time.sleep(30)
+                    return
+                # Continue to execute strategy after finding market
+            
+            # Check if we should stop trading (60 seconds before end)
+            if self.should_stop_trading():
+                time_remaining = self.get_time_remaining_seconds()
+                logger.warning(f"Market ending in {time_remaining:.1f} seconds - stopping new orders")
+                return
+            
+            # Step A: Market Pulse - Get best bids for both sides
+            prices = self.get_market_prices()
+            if not prices:
+                logger.warning("Could not fetch market prices")
+                return
+            
+            best_bid_YES, best_bid_NO = prices
+            
+            # Step B: The Arbitrage Math - Calculate limit prices
+            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+            
+            # Calculate sum for logging
+            price_sum = limit_price_YES + limit_price_NO
+            safe_to_trade = price_sum <= 1.00
+            
+            # Log status line
+            logger.info(
+                f"[YES: {limit_price_YES:.2f} | NO: {limit_price_NO:.2f} | Sum: {price_sum:.2f}] "
+                f"{'✅ Safe to Trade' if safe_to_trade else '❌ Sum > 1.00'}"
+            )
+            
+            # Safety check: Never trade if sum > 1.00
+            if not safe_to_trade:
+                logger.warning(f"Price sum {price_sum:.2f} > 1.00 - skipping trade")
+                return
+            
+            # Step C & D: Balanced Entry or Rebalancing
+            yes_shares = self.inventory["YES"]
+            no_shares = self.inventory["NO"]
+            
+            if yes_shares < 0.01 and no_shares < 0.01:
+                # Step C: Balanced Entry (inventory is 0-0)
+                self.place_balanced_entry(limit_price_YES, limit_price_NO)
+            else:
+                # Step D: Rebalancing (Legging-In)
+                self.place_rebalancing_order(limit_price_YES, limit_price_NO)
         
         except Exception as e:
             logger.error(f"Error in trading cycle: {e}", exc_info=True)
@@ -435,36 +384,27 @@ class TradingBot:
     def run(self):
         """Main execution loop"""
         self.running = True
-        logger.info("Starting trading bot...")
+        logger.info("=" * 80)
+        logger.info("Starting Trading Bot - Legging-In Golden Rule Strategy")
+        logger.info("=" * 80)
         
         # Initial market selection
-        logger.info("Selecting initial BTC 15-minute market...")
-        best_market = self.scanner.get_best_btc_market()
-        if not best_market:
-            logger.error("No suitable BTC 15-minute markets found. Exiting.")
+        logger.info("Finding initial BTC 15-minute market...")
+        if not self.find_and_setup_market():
+            logger.error("Could not find initial market. Exiting.")
             return
-        
-        self.switch_market(best_market)
-        self.last_scanner_check = time.time()
         
         try:
             while self.running:
                 try:
-                    # Check if we should update market (every 30 seconds)
-                    self.check_and_update_market()
-                    
                     # Execute trading cycle
                     self.execute_trading_cycle()
                     
-                    # Log current state
-                    if self.strategy:
-                        imbalance = self.strategy.get_inventory_imbalance()
-                        logger.info(
-                            f"Current state - Market: {self.current_market_id}, "
-                            f"YES: {self.strategy.inventory['YES']:.2f}, "
-                            f"NO: {self.strategy.inventory['NO']:.2f}, "
-                            f"Imbalance: {imbalance*100:.2f}%"
-                        )
+                    # Log current inventory
+                    logger.info(
+                        f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
+                        f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
+                    )
                     
                 except KeyboardInterrupt:
                     logger.info("Received interrupt signal - shutting down...")
@@ -490,9 +430,8 @@ class TradingBot:
 
 def main():
     """Main entry point"""
-    # Bot now automatically finds markets - no market_id needed
     logger.info("Starting Inventory-Aware Market Maker Bot")
-    logger.info("Bot will automatically find and trade the best markets")
+    logger.info("Strategy: Legging-In Golden Rule (Target Sum: 0.99)")
     
     try:
         bot = TradingBot()
