@@ -70,6 +70,12 @@ class TradingBot:
         self.last_orderbook_log_time = 0
         self.orderbook_log_interval = 30  # Log orderbook depth every 30 seconds
         
+        # Redemption queue management
+        self.pending_redemptions_file = "pending_redemptions.json"
+        self.market_expiry_time = None  # Timestamp when current market expires
+        self.redemption_check_interval = 60  # Check for redemption every 60 seconds
+        self.last_redemption_check = 0
+        
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
