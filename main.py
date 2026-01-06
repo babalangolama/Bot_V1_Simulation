@@ -11,7 +11,7 @@ from market_scanner import MarketScanner
 from config import (
     STRATEGY_LOOP_INTERVAL_SECONDS,
     SCANNER_INTERVAL_SECONDS,
-    MARKET_EXPIRY_WARNING_MINUTES,
+    MIN_MINUTES_TO_EXPIRY,
     LOG_LEVEL
 )
 
@@ -36,6 +36,7 @@ class TradingBot:
         self.yes_token_id = None
         self.no_token_id = None
         self.last_scanner_check = 0
+        self.close_only_mode = False  # Flag for close-only mode when market expiring soon
         
         try:
             logger.info("Initializing TradingBot...")
@@ -142,46 +143,166 @@ class TradingBot:
     
     def check_market_expiry(self) -> bool:
         """
-        Check if current market is expiring soon and switch if inventory is clear
+        Check if current market is expiring soon (< 3 minutes)
+        Enters close-only mode and cancels open orders
         
         Returns:
-            True if market was switched, False otherwise
+            True if entered close-only mode or switched market, False otherwise
         """
         if not self.current_market:
             return False
         
-        # Check if market is expiring soon (< 2 minutes)
-        if self.scanner.is_market_expiring_soon(self.current_market, MARKET_EXPIRY_WARNING_MINUTES):
-            logger.warning(
-                f"Current market expiring in < {MARKET_EXPIRY_WARNING_MINUTES} minutes - "
-                f"checking if we can switch..."
-            )
+        # Check if market is expiring soon (< 3 minutes)
+        if self.scanner.is_market_expiring_soon(self.current_market):
+            time_remaining = self.scanner.get_time_remaining_minutes(self.current_market)
             
-            # Only switch if inventory is clear
+            if not self.close_only_mode:
+                logger.warning(
+                    f"Market expiring in {time_remaining:.1f} minutes (< {MIN_MINUTES_TO_EXPIRY} mins) - "
+                    f"Entering CLOSE ONLY mode"
+                )
+                self.close_only_mode = True
+                
+                # Cancel all open limit orders
+                self.cancel_all_open_orders()
+            
+            # If inventory is clear, try to switch to next market
             if not self.has_active_position():
                 logger.info("Inventory clear - switching to next BTC 15-min market")
                 best_market = self.scanner.get_best_btc_market()
                 if best_market:
                     new_market_id = best_market.get("id") or best_market.get("market_id")
                     if new_market_id != self.current_market_id:
+                        self.close_only_mode = False  # Reset flag for new market
                         return self.switch_market(best_market)
                     else:
                         logger.info("Next market is the same - staying put")
                 else:
-                    logger.warning("No next BTC market found")
+                    logger.warning("No next BTC market found - waiting...")
             else:
-                logger.warning(
-                    f"Cannot switch - active position detected: "
+                # In close-only mode, aggressively try to merge/sell inventory
+                logger.info(
+                    f"Close-only mode: Attempting to exit position - "
                     f"YES={self.strategy.inventory['YES']:.2f}, "
                     f"NO={self.strategy.inventory['NO']:.2f}"
                 )
+        else:
+            # Market has more than 3 minutes left - exit close-only mode if we were in it
+            if self.close_only_mode:
+                logger.info("Market has > 3 minutes remaining - exiting close-only mode")
+                self.close_only_mode = False
         
         return False
     
+    def cancel_all_open_orders(self):
+        """Cancel all open limit orders for the current market"""
+        try:
+            open_orders = self.market_client.get_open_orders()
+            if not open_orders:
+                return
+            
+            # Filter orders for current market tokens
+            orders_to_cancel = []
+            for order in open_orders:
+                token_id = order.get("token_id") or order.get("tokenId")
+                if token_id in [self.yes_token_id, self.no_token_id]:
+                    orders_to_cancel.append(order)
+            
+            if orders_to_cancel:
+                logger.info(f"Canceling {len(orders_to_cancel)} open orders...")
+                for order in orders_to_cancel:
+                    order_id = order.get("order_id") or order.get("id")
+                    if order_id:
+                        self.market_client.cancel_order(order_id)
+                logger.info("All open orders canceled")
+        except Exception as e:
+            logger.error(f"Error canceling open orders: {e}")
+    
+    def attempt_inventory_exit(self) -> bool:
+        """
+        Aggressively attempt to merge/sell inventory in close-only mode
+        
+        Returns:
+            True if exit attempt was made, False otherwise
+        """
+        if not self.strategy:
+            return False
+        
+        yes_shares = self.strategy.inventory["YES"]
+        no_shares = self.strategy.inventory["NO"]
+        
+        # If we have both YES and NO shares, we can merge them (YES + NO = 1.0)
+        # This is the ideal exit - we get $1.00 per complete set
+        min_shares = min(yes_shares, no_shares)
+        
+        if min_shares > 0.01:  # Have at least some complete sets
+            logger.info(
+                f"Can merge {min_shares:.2f} complete sets (YES + NO = $1.00 each)"
+            )
+            # Note: Actual merging would require selling the complete set
+            # For now, we'll log this - actual implementation depends on Polymarket API
+            # The shares will resolve automatically when market closes
+            return True
+        
+        # If imbalanced, try to buy the missing side to complete sets
+        if yes_shares > no_shares:
+            missing = yes_shares - no_shares
+            logger.info(f"Need {missing:.2f} NO shares to complete sets")
+            # Try to buy NO at market price
+            return self.place_emergency_order("NO", missing)
+        elif no_shares > yes_shares:
+            missing = no_shares - yes_shares
+            logger.info(f"Need {missing:.2f} YES shares to complete sets")
+            # Try to buy YES at market price
+            return self.place_emergency_order("YES", missing)
+        
+        return False
+    
+    def place_emergency_order(self, side: str, quantity: float) -> bool:
+        """
+        Place an emergency market order to complete sets in close-only mode
+        
+        Args:
+            side: "YES" or "NO"
+            quantity: Number of shares to buy
+            
+        Returns:
+            True if order placed, False otherwise
+        """
+        try:
+            token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
+            if not token_id:
+                return False
+            
+            # Get best ask price (we need to cross the spread)
+            best_bid_ask = self.market_client.get_best_bid_ask(token_id)
+            if not best_bid_ask:
+                return False
+            
+            _, _, best_ask_price, _ = best_bid_ask
+            
+            # Place market order at ask price
+            result = self.market_client.place_limit_order(
+                token_id,
+                "BUY",
+                best_ask_price,
+                quantity
+            )
+            
+            if result:
+                self.strategy.update_inventory(side, quantity, best_ask_price)
+                logger.info(f"Emergency order placed: {side} {quantity:.2f} shares at {best_ask_price:.4f}")
+                return True
+            
+            return False
+        except Exception as e:
+            logger.error(f"Error placing emergency order: {e}")
+            return False
+    
     def check_and_update_market(self) -> bool:
         """
-        Check if we should update the market (every 1 minute for BTC 15-min markets)
-        Also checks for market expiry and switches immediately if inventory is clear
+        Check if we should update the market (every 30 seconds for BTC 15-min markets)
+        Also checks for market expiry and enters close-only mode
         
         Returns:
             True if market was updated, False otherwise
@@ -195,7 +316,7 @@ class TradingBot:
                 self.last_scanner_check = now
                 return True
         
-        # Check every SCANNER_INTERVAL_SECONDS (1 minute)
+        # Check every SCANNER_INTERVAL_SECONDS (30 seconds)
         if time_since_last_check < SCANNER_INTERVAL_SECONDS:
             return False
         
@@ -244,12 +365,11 @@ class TradingBot:
                     logger.error("No BTC 15-minute markets available")
                     return
             
-            # Check if market is too close to end
-            if self.strategy.is_market_too_close_to_end():
-                logger.warning("Market too close to end - entering close-only mode")
-                # In close-only mode, we could implement logic to merge shares
-                # For now, we'll skip new positions
-                return
+            # Check if in close-only mode (market expiring < 3 mins)
+            if self.close_only_mode:
+                logger.debug("Close-only mode active - attempting to exit inventory")
+                self.attempt_inventory_exit()
+                return  # Don't open new positions in close-only mode
             
             # Check for leg risk
             if self.strategy.check_legging_risk():
@@ -334,7 +454,7 @@ class TradingBot:
         try:
             while self.running:
                 try:
-                    # Check if we should update market (every 30 minutes)
+                    # Check if we should update market (every 30 seconds)
                     self.check_and_update_market()
                     
                     # Execute trading cycle

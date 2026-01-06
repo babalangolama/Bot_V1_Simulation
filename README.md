@@ -1,6 +1,6 @@
-# Inventory-Aware Market Maker Bot for Polymarket
+# BTC 15-Minute Market Maker Bot for Polymarket
 
-A sophisticated algorithmic trading bot that implements a delta-neutral market making strategy on Polymarket (Polygon Network).
+A specialized algorithmic trading bot that implements a delta-neutral market making strategy exclusively for **Bitcoin (BTC) 15-Minute Price Prediction** markets on Polymarket (Polygon Network).
 
 ## Features
 
@@ -8,7 +8,7 @@ A sophisticated algorithmic trading bot that implements a delta-neutral market m
 - **Weighted Average Cost Pricing**: Uses existing inventory to subsidize new positions
 - **Inventory Management**: Automatically rebalances to maintain neutrality
 - **Iceberg Orders**: Executes large positions in small, randomized chunks
-- **Automatic Market Selection**: Scans and selects best markets based on volume, spread, and expiry
+- **BTC 15-Minute Market Hunter**: Automatically finds and trades live Bitcoin 15-minute prediction markets
 - **Portfolio Management**: Enforces 85% wallet usage limit (keeps 15% safety buffer)
 - **Risk Management**: Time guards, leg risk protection, and stop-loss mechanisms
 
@@ -34,21 +34,26 @@ A sophisticated algorithmic trading bot that implements a delta-neutral market m
    ```
    
    The bot will automatically:
-   - Scan for the best markets based on volume, spread, and expiry criteria
-   - Select markets with >$10k volume, tight spreads (<$0.05), and >24h to expiry
-   - Prefer "Crypto" or "Politics" categories
-   - Re-scan every 30 minutes (only switches if no active position)
+   - Hunt for live Bitcoin 15-minute price prediction markets
+   - Filter markets expiring within 20 minutes from now
+   - Select markets with tight spreads (<$0.05) and active status
+   - Re-scan every 1 minute for new markets
+   - Automatically switch to next market when current one expires (<2 mins) if inventory is clear
 
 ## Strategy Overview
 
 The bot operates on the principle of "legging in" to positions by:
-1. **Automatic Market Selection**: Scans for best markets (>$10k volume, <$0.05 spread, >24h expiry)
-2. Joining the best bid (or crossing spread if urgent rebalance needed)
-3. Calculating weighted average cost before each trade
-4. Executing only if projected package cost < 0.99
-5. **Portfolio Limit Check**: Blocks new opening orders if they would exceed 85% of wallet balance
-6. Maintaining delta neutrality based on share count
-7. Using small, randomized order sizes to minimize slippage
+1. **BTC 15-Minute Market Hunter**: Continuously scans for live Bitcoin 15-minute prediction markets
+   - Markets must expire between NOW and NOW + 20 minutes
+   - Only trades markets with "Bitcoin" or "BTC" in the name
+   - Selects highest volume market if multiple matches found
+2. **Fast Market Switching**: Re-scans every 1 minute and switches immediately when market expires (<2 mins) if inventory is clear
+3. Joining the best bid (or crossing spread if urgent rebalance needed)
+4. Calculating weighted average cost before each trade
+5. Executing only if projected package cost < 0.99
+6. **Portfolio Limit Check**: Blocks new opening orders if they would exceed 85% of wallet balance
+7. Maintaining delta neutrality based on share count
+8. Using small, randomized order sizes to minimize slippage
 
 ### Portfolio Management (85% Rule)
 

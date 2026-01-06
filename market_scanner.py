@@ -7,7 +7,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone, timedelta
 from market_client import MarketClient
-from config import MAX_SPREAD_USD
+from config import MAX_SPREAD_USD, MIN_MINUTES_TO_EXPIRY
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -100,24 +100,47 @@ class MarketScanner:
     
     def is_market_in_time_window(self, market: Dict) -> bool:
         """
-        Check if market end time is between NOW and NOW + 20 minutes
+        Check if market is in the "sweet spot" time window
+        
+        Time Window Logic:
+        - Condition 1 (Not Too Far): Time_Remaining < 20 Minutes (catch current active 15m market)
+        - Condition 2 (Not Too Late): Time_Remaining > 3 Minutes (avoid expiry chaos)
         
         Args:
             market: Market dictionary from API
             
         Returns:
-            True if market expires within 20 minutes from now
+            True if market is in the 3-20 minute window
         """
         end_time = self.get_market_end_time(market)
         if not end_time:
             return False
         
         now = datetime.now(timezone.utc)
-        time_until_end = (end_time - now).total_seconds()
+        time_remaining_seconds = (end_time - now).total_seconds()
+        time_remaining_minutes = time_remaining_seconds / 60
         
-        # Market must end between NOW (0 seconds) and NOW + 20 minutes (1200 seconds)
-        # Also check that market hasn't already ended (time_until_end > 0)
-        return 0 < time_until_end <= 20 * 60
+        # Condition 1: Not too far (< 20 minutes) - catch current active 15m market
+        # Condition 2: Not too late (> 3 minutes) - avoid expiry chaos
+        return MIN_MINUTES_TO_EXPIRY < time_remaining_minutes <= 20.0
+    
+    def get_time_remaining_minutes(self, market: Dict) -> Optional[float]:
+        """
+        Get time remaining until market expiry in minutes
+        
+        Args:
+            market: Market dictionary from API
+            
+        Returns:
+            Time remaining in minutes, or None if cannot determine
+        """
+        end_time = self.get_market_end_time(market)
+        if not end_time:
+            return None
+        
+        now = datetime.now(timezone.utc)
+        time_remaining_seconds = (end_time - now).total_seconds()
+        return time_remaining_seconds / 60
     
     def is_market_active(self, market: Dict) -> bool:
         """
@@ -374,22 +397,19 @@ class MarketScanner:
             logger.error(f"Error in get_best_btc_market: {e}", exc_info=True)
             return None
     
-    def is_market_expiring_soon(self, market: Dict, threshold_minutes: float = 2.0) -> bool:
+    def is_market_expiring_soon(self, market: Dict) -> bool:
         """
-        Check if market is expiring soon (within threshold minutes)
+        Check if market is expiring soon (less than MIN_MINUTES_TO_EXPIRY)
+        This triggers "Close Only" mode
         
         Args:
             market: Market dictionary
-            threshold_minutes: Minutes until expiry threshold (default: 2.0)
             
         Returns:
-            True if market expires within threshold minutes
+            True if market expires within MIN_MINUTES_TO_EXPIRY minutes
         """
-        end_time = self.get_market_end_time(market)
-        if not end_time:
+        time_remaining = self.get_time_remaining_minutes(market)
+        if time_remaining is None:
             return False
         
-        now = datetime.now(timezone.utc)
-        time_until_end = (end_time - now).total_seconds() / 60  # Convert to minutes
-        
-        return 0 < time_until_end <= threshold_minutes
+        return 0 < time_remaining <= MIN_MINUTES_TO_EXPIRY
