@@ -48,12 +48,13 @@ class MarketClient:
             
             # Initialize ClobClient with credentials
             # Chain ID 137 = Polygon Mainnet
+            # CRITICAL: signature_type=0 for standard EOA wallets (prevents 'invalid signature' error)
             self.client = ClobClient(
                 host="https://clob.polymarket.com",
                 key=self.private_key,
                 chain_id=137,
                 creds=creds,
-                signature_type=1
+                signature_type=0
             )
             
             logger.info("API credentials set from environment variables")
