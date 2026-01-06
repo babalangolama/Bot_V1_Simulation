@@ -685,7 +685,14 @@ class MarketClient:
             )
             
             normalized["title"] = normalized["question"]
+            # Market slug (critical for BTC market detection)
             normalized["slug"] = market.get("slug") or market.get("id", "")
+            normalized["market_slug"] = (
+                market.get("market_slug") or 
+                market.get("slug") or 
+                market.get("marketSlug") or
+                normalized["slug"]
+            )
             
             # End date (critical for time window filtering)
             normalized["end_date_iso"] = (
