@@ -404,9 +404,20 @@ class TradingBot:
             logger.error("Could not find initial market. Exiting.")
             return
         
+        last_market_rescan = time.time()
+        market_rescan_interval = 5 * 60  # Re-scan market every 5 minutes
+        
         try:
             while self.running:
                 try:
+                    # Re-scan market every 5 minutes to stay on current 15m slot
+                    now = time.time()
+                    if now - last_market_rescan >= market_rescan_interval:
+                        logger.info("Re-scanning for current 15-minute market slot...")
+                        if self.find_and_setup_market():
+                            logger.info("Market updated successfully")
+                        last_market_rescan = now
+                    
                     # Execute trading cycle
                     self.execute_trading_cycle()
                     

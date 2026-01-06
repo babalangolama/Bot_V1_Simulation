@@ -293,12 +293,13 @@ class MarketScanner:
                     logger.debug(f"  Market found but time_remaining is None - skipping")
                     continue
                 
-                if time_remaining <= 2.0:
-                    logger.debug(f"  Market found but too close to expiry (time_remaining: {time_remaining:.1f} mins <= 2) - skipping")
+                # Filter: Market is "Live" if 0 < time_remaining < 20 minutes
+                if time_remaining <= 0:
+                    logger.debug(f"  Market found but expired (time_remaining: {time_remaining:.1f} mins <= 0) - skipping zombie")
                     continue
                 
-                if time_remaining >= 480.0:
-                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins >= 480) - skipping")
+                if time_remaining >= 20.0:
+                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins >= 20) - skipping")
                     continue
                 
                 # Valid market found - store it
@@ -374,21 +375,29 @@ class MarketScanner:
             
             logger.info(f"Found event with {len(markets)} markets")
             
-            # Find the market where slug matches our predicted slug
+            # CRITICAL: Find the market where slug matches our predicted slug
+            # We MUST use the market's endDateISO, NOT the event's endDateISO
             target_market = None
             for market in markets:
                 if not isinstance(market, dict):
                     continue
                 
                 market_slug = market.get("slug") or market.get("market_slug") or ""
-                if market_slug == slug or slug in market_slug:
+                # Exact match is preferred
+                if market_slug == slug:
                     target_market = market
+                    logger.debug(f"Found exact slug match: {market_slug}")
+                    break
+                # Also check if slug is contained (for variations)
+                elif slug in market_slug or market_slug in slug:
+                    target_market = market
+                    logger.debug(f"Found partial slug match: {market_slug}")
                     break
             
             # If exact match not found, use first market (should be the right one)
             if not target_market and len(markets) > 0:
                 target_market = markets[0]
-                logger.info(f"Using first market (slug match not found, using: {target_market.get('slug', 'unknown')})")
+                logger.warning(f"Using first market (slug match not found, using: {target_market.get('slug', 'unknown')})")
             
             if not target_market:
                 logger.warning(f"No valid market found in event: {slug}")
@@ -399,8 +408,9 @@ class MarketScanner:
             condition_id = target_market.get("conditionId") or target_market.get("condition_id") or market_id
             
             # CRITICAL FIX: Extract endDateISO from the MARKET object, NOT the event
-            # The event's endDateISO might be different (causing -911 minute errors)
-            # DO NOT use event_data.get("endDateISO") - use target_market.get("endDateISO")
+            # The event's endDateISO is set to midnight (00:00) and is WRONG
+            # The market's endDateISO is the true resolution time (e.g., 15:30 UTC)
+            # DO NOT use event_data.get("endDateISO") - ALWAYS use target_market.get("endDateISO")
             end_date_iso = (
                 target_market.get("endDateISO") or 
                 target_market.get("endDateIso") or 
@@ -411,6 +421,8 @@ class MarketScanner:
             
             if not end_date_iso:
                 logger.warning(f"Market missing endDateISO: {slug}")
+                # Log what fields are available for debugging
+                logger.debug(f"Available market fields: {list(target_market.keys())}")
                 return None
             
             # Parse end time (UTC)
@@ -424,6 +436,14 @@ class MarketScanner:
             if time_remaining is None:
                 logger.warning(f"Could not calculate time remaining")
                 return None
+            
+            # DEBUGGING: Log the true market expiry vs event expiry
+            event_end_date = event_data.get("endDateISO") or event_data.get("endDateIso") or "N/A"
+            logger.info(
+                f"[SCANNER] Found true market expiry: {end_time.isoformat()} | "
+                f"Real time left: {time_remaining:.1f} mins | "
+                f"(Event expiry was: {event_end_date})"
+            )
             
             # Log clearly: "Checking Market: {slug} | Ends at: {market_end_time} UTC | Remaining: {time_remaining} mins"
             logger.info(
