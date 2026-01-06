@@ -812,20 +812,21 @@ class TradingBot:
                         
                         logger.info(f"[Active Order] YES: {yes_status} | NO: {no_status} | Waiting...")
                         
-                        # Get prices and calculate sum
+                        # Get prices and calculate sum (using Best Ask prices)
                         prices = self.get_market_prices()
                         if prices:
-                            best_bid_YES, best_bid_NO = prices
-                            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
-                            price_sum = limit_price_YES + limit_price_NO
+                            best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO = prices
+                            price_sum = best_ask_YES + best_ask_NO  # Golden Rule: Sum of Best Asks
                             
-                            # Log inventory and pulse
+                            # Log inventory and pulse (show both sides of book)
                             imbalance = self.get_inventory_imbalance()
                             logger.info(
                                 f"[Inventory] YES: {self.inventory['YES']:.2f} | NO: {self.inventory['NO']:.2f} | Imbalance: {imbalance:.2f}"
                             )
                             logger.info(
-                                f"[Pulse] Sum: {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
+                                f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
+                                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
+                                f"Sum (Ask): {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
                             )
                         else:
                             logger.info("[Market Pulse] Waiting for liquidity...")
