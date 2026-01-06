@@ -607,19 +607,6 @@ class TradingBot:
         else:
             # Inventory is balanced (within tolerance)
             return False
-                
-                # Track active order
-                self.active_orders["NO"] = {
-                    "order_id": order_id,
-                    "timestamp": time.time(),
-                    "token_id": self.no_token_id
-                }
-                
-                logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f} | Order ID: {order_id}")
-                return True
-            else:
-                logger.error("✗ Rebalancing order failed: NO")
-                return False
         
         elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
             # We have too many NO - need to buy YES to balance
