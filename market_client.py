@@ -8,7 +8,7 @@ import requests
 from typing import Dict, Optional, List, Tuple
 from dotenv import load_dotenv
 from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import ApiCreds
+from py_clob_client.clob_types import ApiCreds, OrderArgs
 from py_clob_client.constants import POLYGON
 from web3 import Web3
 from eth_account import Account
@@ -143,41 +143,55 @@ class MarketClient:
     
     def place_limit_order(
         self,
-        market_id: str,
+        token_id: str,
         side: str,
         price: float,
-        size: float,
-        order_type: str = "LIMIT"
+        size: float
     ) -> Optional[Dict]:
         """
-        Place a limit order
+        Place a limit order using OrderArgs and create_and_post_order
         
         Args:
-            market_id: The market identifier
+            token_id: The token identifier (YES or NO token ID)
             side: "BUY" or "SELL"
-            price: Limit price
-            size: Order size in shares
-            order_type: Order type (default: "LIMIT")
+            price: Limit price (will be rounded to 4 decimal places)
+            size: Order size in shares (will be rounded to 4 decimal places)
             
         Returns:
-            Order response dictionary or None if error
+            Order response dictionary with order_id, or None if error
         """
         try:
-            # ClobClient expects price and size as strings or floats
-            order = self.client.create_order(
-                token_id=market_id,
-                side=side.upper(),
-                price=str(price),
-                size=str(size),
-                order_type=order_type
+            # Round price and size to 4 decimal places for precision
+            # Polymarket typically uses 2-4 decimal places (0.0001 increments)
+            rounded_price = round(float(price), 4)
+            rounded_size = round(float(size), 4)
+            
+            # Validate inputs
+            if rounded_price <= 0 or rounded_size <= 0:
+                logger.error(f"Invalid order parameters: price={rounded_price}, size={rounded_size}")
+                return None
+            
+            # Create OrderArgs object
+            order_args = OrderArgs(
+                token_id=str(token_id),
+                price=rounded_price,
+                size=rounded_size,
+                side=side.upper()  # 'BUY' or 'SELL'
             )
             
-            result = self.client.place_order(order)
-            logger.info(f"Placed {side} order: {size} shares at {price}")
-            return result
+            # Use create_and_post_order (signs and sends in one go)
+            logger.info(f"Placing {side} order: {rounded_size:.4f} shares at {rounded_price:.4f}")
+            response = self.client.create_and_post_order(order_args)
+            
+            if response:
+                logger.info(f"✓ Order placed successfully: {side} {rounded_size:.4f} shares at {rounded_price:.4f}")
+                return response
+            else:
+                logger.error("Order placement returned None response")
+                return None
             
         except Exception as e:
-            logger.error(f"Error placing order: {e}")
+            logger.error(f"Error placing order: {e}", exc_info=True)
             return None
     
     def place_market_order(

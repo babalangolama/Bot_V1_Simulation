@@ -205,10 +205,13 @@ class TradingBot:
         )
         
         if result:
+            # Extract order ID from response
+            order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
+            
             # Update inventory and entry cost
             self.inventory[side] += order_size_shares
             self.entry_costs[side] = price
-            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f}")
+            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f} | Order ID: {order_id}")
             return True
         else:
             logger.error(f"✗ Order failed: {side}")
