@@ -327,20 +327,63 @@ class MarketClient:
             logger.error(f"Error fetching market info for {market_id}: {e}")
             return None
     
-    def get_markets(self, **kwargs) -> List[Dict]:
+    def get_markets(self, active_only: bool = True, **kwargs) -> List[Dict]:
         """
-        Get list of active markets from Polymarket
+        Get list of ACTIVE markets from Polymarket (forces active=True to avoid archived markets)
         
         Args:
-            **kwargs: Optional filters (e.g., closed, active_only, cursor, etc.)
+            active_only: Force fetch only active markets (default: True)
+            **kwargs: Optional filters (e.g., closed, cursor, etc.)
             
         Returns:
             List of market dictionaries or dict with pagination info
         """
         try:
-            result = self.client.get_markets(**kwargs)
-            # Return as-is - could be list or dict with pagination
-            return result
+            # FORCE active markets - try multiple parameter formats
+            params = kwargs.copy()
+            
+            if active_only:
+                # Try different parameter names that might work
+                # Priority: active=True, then closed=False, then active_only=True
+                if "active" not in params and "closed" not in params and "active_only" not in params:
+                    # Try active=True first (most common)
+                    try:
+                        params["active"] = True
+                        result = self.client.get_markets(**params)
+                        logger.debug("Successfully fetched markets with active=True")
+                        return result
+                    except (TypeError, ValueError) as e:
+                        logger.debug(f"active=True failed: {e}, trying closed=False")
+                        # Remove active and try closed=False
+                        params.pop("active", None)
+                        params["closed"] = False
+                        try:
+                            result = self.client.get_markets(**params)
+                            logger.debug("Successfully fetched markets with closed=False")
+                            return result
+                        except (TypeError, ValueError) as e2:
+                            logger.debug(f"closed=False failed: {e2}, trying active_only=True")
+                            # Remove closed and try active_only
+                            params.pop("closed", None)
+                            params["active_only"] = True
+                            try:
+                                result = self.client.get_markets(**params)
+                                logger.debug("Successfully fetched markets with active_only=True")
+                                return result
+                            except (TypeError, ValueError) as e3:
+                                logger.warning(f"All active filters failed, using basic call: {e3}")
+                                # Last resort: pass through kwargs as-is
+                                result = self.client.get_markets(**kwargs)
+                                return result
+                else:
+                    # User provided their own active/closed params, use them
+                    result = self.client.get_markets(**params)
+                    return result
+            else:
+                # User explicitly wants all markets (including closed)
+                result = self.client.get_markets(**kwargs)
+                return result
+                
         except Exception as e:
             logger.error(f"Error fetching markets: {e}")
             return []

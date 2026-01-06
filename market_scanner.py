@@ -40,6 +40,7 @@ class MarketScanner:
     def is_btc_market(self, market: Dict) -> Tuple[bool, str]:
         """
         Check if market is a Bitcoin/BTC market with robust field checking
+        Specifically looks for "Bitcoin" (case insensitive) in market name
         
         Args:
             market: Market dictionary from API
@@ -54,6 +55,25 @@ class MarketScanner:
             logger.info("=" * 80)
             logger.info(f"Market keys: {list(market.keys())}")
             logger.info(f"Full market data: {market}")
+            
+            # CRITICAL: Log end_date_iso to verify we're getting current markets
+            end_date = market.get("end_date_iso") or market.get("endDate") or market.get("endDateISO")
+            if end_date:
+                logger.info(f"FIRST MARKET end_date_iso: {end_date}")
+                # Parse and check year
+                try:
+                    from dateutil import parser
+                    dt = parser.parse(str(end_date))
+                    year = dt.year
+                    if year < 2024:
+                        logger.error(f"⚠️  WARNING: First market is from {year} (ARCHIVED)! API is returning old markets!")
+                    else:
+                        logger.info(f"✓ First market is from {year} (CURRENT)")
+                except:
+                    pass
+            else:
+                logger.warning("First market has no end_date_iso field")
+            
             logger.info("=" * 80)
             self.first_market_logged = True
         
@@ -92,9 +112,11 @@ class MarketScanner:
                     text_to_search += " " + value.lower()
                     found_fields.append(f"market.{field}='{value}'")
         
-        # Check for Bitcoin or BTC keywords
-        keywords = ["bitcoin", "btc"]
-        is_btc = any(keyword in text_to_search for keyword in keywords)
+        # Check for Bitcoin keyword (case insensitive)
+        # User says market name is like "Bitcoin Up or Down"
+        # So we specifically look for "bitcoin" (case insensitive)
+        text_lower = text_to_search.lower()
+        is_btc = "bitcoin" in text_lower or "btc" in text_lower
         
         # Get a readable market identifier for logging
         market_id = market.get("id") or market.get("market_id") or "unknown"
@@ -402,24 +424,21 @@ class MarketScanner:
                 page_count += 1
                 logger.debug(f"Fetching page {page_count} (cursor: {cursor})...")
                 
+                # ALWAYS force active markets - pass active_only=True
                 # Try to fetch with cursor if available
                 if cursor:
                     try:
-                        # Try different pagination parameter names
-                        page_markets = self.market_client.get_markets(cursor=cursor)
+                        # Try different pagination parameter names, but ALWAYS with active=True
+                        page_markets = self.market_client.get_markets(active_only=True, cursor=cursor)
                     except TypeError:
                         try:
-                            page_markets = self.market_client.get_markets(next=cursor)
+                            page_markets = self.market_client.get_markets(active_only=True, next=cursor)
                         except TypeError:
-                            # If cursor doesn't work, try without it
-                            page_markets = self.market_client.get_markets()
+                            # If cursor doesn't work, try without it but still force active
+                            page_markets = self.market_client.get_markets(active_only=True)
                 else:
-                    # First page - try with active filter
-                    try:
-                        page_markets = self.market_client.get_markets(closed=False, active_only=True)
-                    except Exception:
-                        # Fallback to basic call
-                        page_markets = self.market_client.get_markets()
+                    # First page - ALWAYS force active markets
+                    page_markets = self.market_client.get_markets(active_only=True)
                 
                 # Handle different response formats
                 if isinstance(page_markets, dict):
