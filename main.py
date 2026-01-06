@@ -587,9 +587,41 @@ class TradingBot:
         orders_by_side = self.get_active_orders_by_side()
         return len(orders_by_side[side]) > 0
     
+    def sync_order_tracking(self):
+        """
+        Sync our order tracking with actual orders from API
+        Clears tracking for orders that no longer exist
+        """
+        orders_by_side = self.get_active_orders_by_side()
+        
+        # Check if tracked YES order still exists
+        if self.active_orders["YES"]:
+            tracked_order_id = self.active_orders["YES"].get("order_id")
+            order_exists = any(
+                (o.get("order_id") or o.get("id") or o.get("orderId")) == tracked_order_id
+                for o in orders_by_side["YES"]
+            )
+            if not order_exists:
+                logger.debug("Tracked YES order no longer exists - clearing tracking")
+                self.active_orders["YES"] = None
+        
+        # Check if tracked NO order still exists
+        if self.active_orders["NO"]:
+            tracked_order_id = self.active_orders["NO"].get("order_id")
+            order_exists = any(
+                (o.get("order_id") or o.get("id") or o.get("orderId")) == tracked_order_id
+                for o in orders_by_side["NO"]
+            )
+            if not order_exists:
+                logger.debug("Tracked NO order no longer exists - clearing tracking")
+                self.active_orders["NO"] = None
+    
     def execute_trading_cycle(self):
         """Execute one cycle of the Golden Rule strategy with all safety filters"""
         try:
+            # Sync order tracking with actual orders
+            self.sync_order_tracking()
+            
             # Get active orders by side for order locking
             orders_by_side = self.get_active_orders_by_side()
             has_yes_order = len(orders_by_side["YES"]) > 0
