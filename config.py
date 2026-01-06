@@ -37,6 +37,7 @@ MAX_SLEEP_SECONDS = 5  # Maximum sleep between orders
 # Risk Management
 LEGGING_RISK_TIMEOUT_SECONDS = 15 * 60  # 15 minutes
 MARKET_CLOSE_BUFFER_SECONDS = 30 * 60  # 30 minutes before market close
+MAX_PORTFOLIO_USAGE_PCT = 0.85  # Maximum 85% of wallet balance can be used for positions
 
 # Strategy Parameters
 STRATEGY_LOOP_INTERVAL_SECONDS = 5  # How often to check and execute strategy

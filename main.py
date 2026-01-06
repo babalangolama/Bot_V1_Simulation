@@ -86,6 +86,9 @@ class TradingBot:
             # For now, we'll use the YES token ID as the primary identifier
             self.strategy = Strategy(self.market_client, yes_token_id)
             
+            # Set token IDs for portfolio calculations
+            self.strategy.set_token_ids(yes_token_id, no_token_id)
+            
             # Store market info
             self.current_market = market
             self.current_market_id = market_id

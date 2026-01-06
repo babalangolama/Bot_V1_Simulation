@@ -16,7 +16,8 @@ from config import (
     MIN_SLEEP_SECONDS,
     MAX_SLEEP_SECONDS,
     LEGGING_RISK_TIMEOUT_SECONDS,
-    MARKET_CLOSE_BUFFER_SECONDS
+    MARKET_CLOSE_BUFFER_SECONDS,
+    MAX_PORTFOLIO_USAGE_PCT
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -58,6 +59,10 @@ class Strategy:
         # Market info cache
         self.market_info = None
         self._update_market_info()
+        
+        # Store token IDs for getting current prices
+        self.yes_token_id = None
+        self.no_token_id = None
     
     def _update_market_info(self):
         """Update cached market information"""
@@ -152,6 +157,178 @@ class Strategy:
         
         return projected_package_cost
     
+    def set_token_ids(self, yes_token_id: str, no_token_id: str):
+        """
+        Set YES and NO token IDs for portfolio calculations
+        
+        Args:
+            yes_token_id: YES token identifier
+            no_token_id: NO token identifier
+        """
+        self.yes_token_id = yes_token_id
+        self.no_token_id = no_token_id
+    
+    def calculate_current_exposure(self) -> float:
+        """
+        Calculate current exposure value in USD
+        
+        Formula: (Yes_Shares * Current_Price) + (No_Shares * Current_Price)
+        
+        Returns:
+            Current exposure value in USD
+        """
+        exposure = 0.0
+        
+        # Get current prices from orderbook
+        if self.yes_token_id:
+            yes_bid_ask = self.market_client.get_best_bid_ask(self.yes_token_id)
+            if yes_bid_ask:
+                # Use mid price (average of bid and ask)
+                yes_price = (yes_bid_ask[0] + yes_bid_ask[2]) / 2.0
+                exposure += self.inventory["YES"] * yes_price
+        
+        if self.no_token_id:
+            no_bid_ask = self.market_client.get_best_bid_ask(self.no_token_id)
+            if no_bid_ask:
+                # Use mid price (average of bid and ask)
+                no_price = (no_bid_ask[0] + no_bid_ask[2]) / 2.0
+                exposure += self.inventory["NO"] * no_price
+        
+        return exposure
+    
+    def is_rebalancing_order(self, side: str) -> bool:
+        """
+        Check if an order is for rebalancing (reducing inventory imbalance)
+        
+        Args:
+            side: "YES" or "NO" - the side we want to buy
+            
+        Returns:
+            True if this order reduces imbalance, False otherwise
+        """
+        yes_shares = self.inventory["YES"]
+        no_shares = self.inventory["NO"]
+        
+        # If we have no inventory, it's not rebalancing (it's a new opening)
+        if yes_shares == 0 and no_shares == 0:
+            return False
+        
+        # Calculate imbalance before order
+        total_before = yes_shares + no_shares
+        if total_before == 0:
+            return False
+        
+        imbalance_before = abs(yes_shares - no_shares) / total_before
+        
+        # Simulate inventory after order (add 1 share to the side we're buying)
+        if side.upper() == "YES":
+            yes_shares_after = yes_shares + 1
+            no_shares_after = no_shares
+        else:
+            yes_shares_after = yes_shares
+            no_shares_after = no_shares + 1
+        
+        total_after = yes_shares_after + no_shares_after
+        imbalance_after = abs(yes_shares_after - no_shares_after) / total_after if total_after > 0 else 0
+        
+        # Rebalancing if imbalance decreases
+        return imbalance_after < imbalance_before
+    
+    def is_closing_order(self, side: str, quantity: float) -> bool:
+        """
+        Check if an order is for closing (reducing total exposure)
+        
+        Args:
+            side: "YES" or "NO"
+            quantity: Number of shares to buy
+            
+        Returns:
+            True if this order reduces total exposure, False otherwise
+        """
+        # For a closing order, we would be selling, not buying
+        # But since we only buy in this strategy, a "closing" order would be
+        # buying the opposite side when we have an imbalance
+        # Actually, in this delta-neutral strategy, we don't "close" by selling
+        # We close by merging shares (YES + NO = 1.0)
+        
+        # For now, we'll consider it closing if we're reducing the larger side
+        # by buying the smaller side when there's significant imbalance
+        yes_shares = self.inventory["YES"]
+        no_shares = self.inventory["NO"]
+        
+        if side.upper() == "YES" and no_shares > yes_shares:
+            # Buying YES when we have more NO - this reduces exposure
+            return True
+        elif side.upper() == "NO" and yes_shares > no_shares:
+            # Buying NO when we have more YES - this reduces exposure
+            return True
+        
+        return False
+    
+    def check_portfolio_limit(
+        self,
+        side: str,
+        price: float,
+        quantity: float
+    ) -> Tuple[bool, str]:
+        """
+        Check if order would exceed portfolio limit (85% rule)
+        
+        Args:
+            side: "YES" or "NO"
+            price: Price per share
+            quantity: Number of shares
+            
+        Returns:
+            Tuple of (is_allowed, reason)
+            is_allowed: True if order is allowed, False if blocked
+            reason: Explanation string
+        """
+        # Exception: Don't block rebalancing or closing orders
+        if self.is_rebalancing_order(side):
+            return (True, "Rebalancing order - allowed")
+        
+        if self.is_closing_order(side, quantity):
+            return (True, "Closing order - allowed")
+        
+        # Get wallet balance
+        wallet_balance = self.market_client.get_usdc_balance()
+        if wallet_balance <= 0:
+            logger.warning("Could not get wallet balance, allowing trade")
+            return (True, "Balance check unavailable")
+        
+        # Calculate budget limit
+        budget_limit = wallet_balance * MAX_PORTFOLIO_USAGE_PCT
+        
+        # Calculate current exposure
+        current_exposure = self.calculate_current_exposure()
+        
+        # Calculate new order size in USD
+        new_order_size_usd = price * quantity
+        
+        # Calculate total exposure after order
+        total_exposure_after = current_exposure + new_order_size_usd
+        
+        # Check if exceeds limit
+        if total_exposure_after > budget_limit:
+            logger.warning(
+                f"Portfolio limit check FAILED: "
+                f"Current exposure=${current_exposure:.2f}, "
+                f"New order=${new_order_size_usd:.2f}, "
+                f"Total after=${total_exposure_after:.2f}, "
+                f"Budget limit=${budget_limit:.2f} (85% of ${wallet_balance:.2f})"
+            )
+            return (False, f"Would exceed 85% limit (${total_exposure_after:.2f} > ${budget_limit:.2f})")
+        
+        logger.debug(
+            f"Portfolio limit check PASSED: "
+            f"Current exposure=${current_exposure:.2f}, "
+            f"New order=${new_order_size_usd:.2f}, "
+            f"Total after=${total_exposure_after:.2f}, "
+            f"Budget limit=${budget_limit:.2f}"
+        )
+        return (True, "Within portfolio limit")
+    
     def should_execute_trade(
         self,
         side: str,
@@ -159,7 +336,7 @@ class Strategy:
         quantity: float
     ) -> bool:
         """
-        Determine if a trade should be executed based on pricing model
+        Determine if a trade should be executed based on pricing model and portfolio limits
         
         Args:
             side: "YES" or "NO"
@@ -173,11 +350,18 @@ class Strategy:
         
         projected_cost = self.calculate_projected_package_cost(side, price, quantity)
         
-        should_execute = projected_cost < threshold
+        # Check pricing model
+        pricing_ok = projected_cost < threshold
+        
+        # Check portfolio limit (only for new opening orders)
+        portfolio_ok, portfolio_reason = self.check_portfolio_limit(side, price, quantity)
+        
+        should_execute = pricing_ok and portfolio_ok
         
         logger.info(
             f"Trade decision for {side}: price={price:.4f}, "
             f"projected_cost={projected_cost:.4f}, threshold={threshold:.4f}, "
+            f"pricing_ok={pricing_ok}, portfolio_ok={portfolio_ok} ({portfolio_reason}), "
             f"execute={should_execute}"
         )
         

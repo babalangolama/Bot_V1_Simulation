@@ -6,6 +6,8 @@ import logging
 from typing import Dict, Optional, List, Tuple
 from py_clob_client.client import ClobClient
 from py_clob_client.constants import POLYGON
+from web3 import Web3
+from eth_account import Account
 from config import (
     PRIVATE_KEY,
     POLYMARKET_API_KEY,
@@ -48,6 +50,18 @@ class MarketClient:
                 # Derive API credentials from private key
                 api_creds = self.client.create_or_derive_api_creds()
                 self.client.set_api_creds(api_creds)
+            
+            # Initialize Web3 for balance checking
+            self.w3 = Web3(Web3.HTTPProvider(POLYGON_RPC_URL))
+            if not self.w3.is_connected():
+                logger.warning(f"Could not connect to Polygon RPC: {POLYGON_RPC_URL}")
+            
+            # USDC.e token address on Polygon
+            self.usdc_address = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+            
+            # Get wallet address from private key
+            account = Account.from_key(PRIVATE_KEY)
+            self.wallet_address = account.address
             
             logger.info("MarketClient initialized successfully")
             
@@ -272,4 +286,64 @@ class MarketClient:
         except Exception as e:
             logger.error(f"Error fetching markets: {e}")
             return []
+    
+    def get_usdc_balance(self) -> float:
+        """
+        Get USDC balance from wallet
+        
+        Returns:
+            USDC balance in USD (with 6 decimals, so divide by 1e6)
+        """
+        try:
+            # USDC ERC20 ABI (minimal - just balanceOf)
+            usdc_abi = [
+                {
+                    "constant": True,
+                    "inputs": [{"name": "_owner", "type": "address"}],
+                    "name": "balanceOf",
+                    "outputs": [{"name": "balance", "type": "uint256"}],
+                    "type": "function"
+                },
+                {
+                    "constant": True,
+                    "inputs": [],
+                    "name": "decimals",
+                    "outputs": [{"name": "", "type": "uint8"}],
+                    "type": "function"
+                }
+            ]
+            
+            usdc_contract = self.w3.eth.contract(
+                address=Web3.to_checksum_address(self.usdc_address),
+                abi=usdc_abi
+            )
+            
+            # Get balance (returns in smallest unit, USDC has 6 decimals)
+            balance_raw = usdc_contract.functions.balanceOf(
+                Web3.to_checksum_address(self.wallet_address)
+            ).call()
+            
+            # Get decimals
+            decimals = usdc_contract.functions.decimals().call()
+            
+            # Convert to USD value
+            balance_usd = balance_raw / (10 ** decimals)
+            
+            logger.debug(f"USDC balance: ${balance_usd:.2f}")
+            return balance_usd
+            
+        except Exception as e:
+            logger.error(f"Error fetching USDC balance: {e}")
+            # Fallback: try to get from ClobClient balances
+            try:
+                balances = self.get_balances()
+                # Look for USDC in balances (might be under different key)
+                for key, value in balances.items():
+                    if "usdc" in key.lower() or "usd" in key.lower():
+                        return float(value)
+            except:
+                pass
+            
+            logger.warning("Could not fetch USDC balance, returning 0")
+            return 0.0
 
