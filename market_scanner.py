@@ -97,7 +97,8 @@ class MarketScanner:
         market_slug_lower = str(market_slug).lower()
         
         if "btc-updown" in market_slug_lower:
-            logger.debug(f"✓ BTC market found by slug: '{market_slug}'")
+            # Log market_slug for debugging (as requested)
+            logger.info(f"✓ BTC market found by slug: market_slug='{market_slug}'")
             return (True, f"Slug contains 'btc-updown': {market_slug}")
         
         # SECONDARY CHECK: Look for "Bitcoin Up or Down" in question/title
