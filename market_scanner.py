@@ -526,7 +526,9 @@ class MarketScanner:
                     continue
                 
                 btc_count += 1
-                logger.info(f"[{idx}] ✓ BTC market found: '{market_display}' - {btc_reason}")
+                # Log market_slug for debugging (as requested)
+                market_slug = market.get("market_slug") or market.get("slug") or "N/A"
+                logger.info(f"[{idx}] ✓ BTC market found: '{market_display}' | market_slug='{market_slug}' | {btc_reason}")
                 
                 # Check if in time window
                 in_window, time_reason = self.is_market_in_time_window(market)
