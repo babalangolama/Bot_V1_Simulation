@@ -102,6 +102,10 @@ class MarketClient:
         """
         Get the best bid and ask prices and sizes
         
+        Strict Parsing:
+        - Best_Bid: orderbook.bids[0].price (Highest buyer)
+        - Best_Ask: orderbook.asks[0].price (Lowest seller)
+        
         Args:
             market_id: The market identifier
             
@@ -123,23 +127,63 @@ class MarketClient:
                 return None
             
             # Best bid is the highest price (first in sorted list)
-            best_bid = bids[0] if bids else None
             # Best ask is the lowest price (first in sorted list)
+            best_bid = bids[0] if bids else None
             best_ask = asks[0] if asks else None
             
             if not best_bid or not best_ask:
                 return None
             
             # OrderSummary objects have .price and .size attributes (not dictionary keys)
-            return (
-                float(best_bid.price),
-                float(best_bid.size),
-                float(best_ask.price),
-                float(best_ask.size)
-            )
+            best_bid_price = float(best_bid.price)
+            best_bid_size = float(best_bid.size)
+            best_ask_price = float(best_ask.price)
+            best_ask_size = float(best_ask.size)
+            
+            return (best_bid_price, best_bid_size, best_ask_price, best_ask_size)
         except Exception as e:
-            logger.error(f"Error parsing orderbook for {market_id}: {e}")
+            logger.error(f"Error parsing orderbook for {market_id}: {e}", exc_info=True)
             return None
+    
+    def log_orderbook_depth(self, token_id: str, depth: int = 5) -> None:
+        """
+        Detailed audit log: Print top N Bids and top N Asks for a token
+        
+        Format: [BOOK-DEBUG] Token {id} | Bids: [p1:s1, p2:s2...] | Asks: [p1:s1, p2:s2...]
+        
+        Args:
+            token_id: Token identifier
+            depth: Number of levels to show (default: 5)
+        """
+        try:
+            orderbook = self.get_orderbook(token_id)
+            if not orderbook:
+                logger.warning(f"[BOOK-DEBUG] Token {token_id} | No orderbook data")
+                return
+            
+            bids = orderbook.bids if orderbook.bids else []
+            asks = orderbook.asks if orderbook.asks else []
+            
+            # Format top N bids
+            bid_strs = []
+            for i, bid in enumerate(bids[:depth]):
+                price = float(bid.price)
+                size = float(bid.size)
+                bid_strs.append(f"{price:.4f}:{size:.2f}")
+            bids_str = f"[{', '.join(bid_strs)}]" if bid_strs else "[]"
+            
+            # Format top N asks
+            ask_strs = []
+            for i, ask in enumerate(asks[:depth]):
+                price = float(ask.price)
+                size = float(ask.size)
+                ask_strs.append(f"{price:.4f}:{size:.2f}")
+            asks_str = f"[{', '.join(ask_strs)}]" if ask_strs else "[]"
+            
+            logger.info(f"[BOOK-DEBUG] Token {token_id} | Bids: {bids_str} | Asks: {asks_str}")
+            
+        except Exception as e:
+            logger.error(f"Error logging orderbook depth for {token_id}: {e}", exc_info=True)
     
     def place_limit_order(
         self,

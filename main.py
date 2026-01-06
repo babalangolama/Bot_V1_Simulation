@@ -110,12 +110,12 @@ class TradingBot:
         
         return True
     
-    def get_market_prices(self) -> Optional[Tuple[float, float]]:
+    def get_market_prices(self) -> Optional[Tuple[float, float, float, float]]:
         """
-        Get best bid prices for both YES and NO tokens
+        Get best bid and ask prices for both YES and NO tokens
         
         Returns:
-            Tuple of (best_bid_YES, best_bid_NO) or None if error
+            Tuple of (best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO) or None if error
         """
         if not self.yes_token_id or not self.no_token_id:
             return None
@@ -127,10 +127,13 @@ class TradingBot:
             if not yes_bid_ask or not no_bid_ask:
                 return None
             
+            # get_best_bid_ask returns: (best_bid_price, best_bid_size, best_ask_price, best_ask_size)
             best_bid_YES = yes_bid_ask[0]  # best_bid_price
-            best_bid_NO = no_bid_ask[0]    # best_bid_price
+            best_ask_YES = yes_bid_ask[2]  # best_ask_price
+            best_bid_NO = no_bid_ask[0]     # best_bid_price
+            best_ask_NO = no_bid_ask[2]    # best_ask_price
             
-            return (best_bid_YES, best_bid_NO)
+            return (best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO)
         except Exception as e:
             logger.error(f"Error fetching market prices: {e}")
             # Wait 2 seconds before retrying (resilience)
@@ -248,23 +251,26 @@ class TradingBot:
         return order_size_shares
     
     
-    def calculate_limit_prices(self, best_bid_YES: float, best_bid_NO: float) -> Tuple[float, float]:
+    def calculate_limit_prices(self, best_ask_YES: float, best_ask_NO: float) -> Tuple[float, float]:
         """
-        Calculate limit prices using the Golden Rule
+        Calculate limit prices using the Golden Rule (based on Best Ask prices)
         
+        The Shift: Calculate using Best Ask prices (actual cost to buy)
         Target Sum: 0.99 (1% profit margin)
-        - limit_price_YES = best_bid_YES
-        - limit_price_NO = 0.99 - limit_price_YES
+        - If Best_Ask_YES + Best_Ask_NO < 0.99, we can instantly market buy and lock profit
+        - limit_price_YES = best_ask_YES (or slightly below for limit order)
+        - limit_price_NO = 0.99 - best_ask_YES (or slightly below for limit order)
         
         Args:
-            best_bid_YES: Best bid price for YES token
-            best_bid_NO: Best bid price for NO token
+            best_ask_YES: Best ask price for YES token (lowest seller)
+            best_ask_NO: Best ask price for NO token (lowest seller)
             
         Returns:
             Tuple of (limit_price_YES, limit_price_NO)
         """
-        limit_price_YES = best_bid_YES
-        limit_price_NO = 0.99 - limit_price_YES
+        # Use Best Ask prices (actual cost to buy)
+        limit_price_YES = best_ask_YES
+        limit_price_NO = 0.99 - best_ask_YES
         
         return (limit_price_YES, limit_price_NO)
     
@@ -652,16 +658,20 @@ class TradingBot:
                 # Re-check time after re-scanning
                 time_remaining_seconds = self.get_time_remaining_seconds()
             
-            # Step A: Market Pulse - Get best bids for both sides
+            # Step A: Market Pulse - Get best bids and asks for both sides
             prices = self.get_market_prices()
             if not prices:
                 logger.info("Waiting for liquidity...")
                 return  # Continue to next iteration
             
-            best_bid_YES, best_bid_NO = prices
+            best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO = prices
             
-            # Step B: The Arbitrage Math - Calculate limit prices
-            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+            # Log orderbook depth for debugging
+            self.market_client.log_orderbook_depth(self.yes_token_id)
+            self.market_client.log_orderbook_depth(self.no_token_id)
+            
+            # Step B: The Arbitrage Math - Calculate limit prices using Best Ask (actual cost)
+            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_ask_YES, best_ask_NO)
             
             # Check and refresh stale orders (> 10 seconds)
             if self.check_and_refresh_stale_orders(limit_price_YES, limit_price_NO):
@@ -669,11 +679,11 @@ class TradingBot:
                 time.sleep(1)
                 prices = self.get_market_prices()
                 if prices:
-                    best_bid_YES, best_bid_NO = prices
-                    limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+                    best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO = prices
+                    limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_ask_YES, best_ask_NO)
                     
-                    # Re-verify Golden Rule after refresh
-                    if not self.check_golden_rule(limit_price_YES, limit_price_NO):
+                    # Re-verify Golden Rule after refresh (using Best Ask prices)
+                    if not self.check_golden_rule(best_ask_YES, best_ask_NO):
                         logger.warning("Golden Rule violated after order refresh - skipping trade")
                         return
             
@@ -682,7 +692,8 @@ class TradingBot:
                 return  # Skip this cycle
             
             # FILTER 2: Golden Rule Hard Stop (Sum < 1.00)
-            if not self.check_golden_rule(limit_price_YES, limit_price_NO):
+            # Use Best Ask prices for Golden Rule (actual cost to buy)
+            if not self.check_golden_rule(best_ask_YES, best_ask_NO):
                 return  # Skip this cycle
             
             # Calculate metrics for logging
