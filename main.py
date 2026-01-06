@@ -806,8 +806,8 @@ class TradingBot:
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("NO", limit_price_NO, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost "
-                    f"(NO @ {limit_price_NO:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
+                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost {projected_total_cost:.2f} > 0.99 "
+                    f"(NO @ {limit_price_NO:.2f}, {order_size_shares:.2f} shares)"
                 )
                 return False
             
