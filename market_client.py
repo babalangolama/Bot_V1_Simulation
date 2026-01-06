@@ -113,8 +113,10 @@ class MarketClient:
             if not orderbook:
                 return None
             
-            bids = orderbook.get("bids", [])
-            asks = orderbook.get("asks", [])
+            # OrderBookSummary is an object, not a dictionary
+            # Use attributes: orderbook.bids and orderbook.asks
+            bids = orderbook.bids if orderbook.bids else []
+            asks = orderbook.asks if orderbook.asks else []
             
             if not bids or not asks:
                 return None
@@ -127,11 +129,12 @@ class MarketClient:
             if not best_bid or not best_ask:
                 return None
             
+            # OrderSummary objects have .price and .size attributes (not dictionary keys)
             return (
-                float(best_bid.get("price", 0)),
-                float(best_bid.get("size", 0)),
-                float(best_ask.get("price", 0)),
-                float(best_ask.get("size", 0))
+                float(best_bid.price),
+                float(best_bid.size),
+                float(best_ask.price),
+                float(best_ask.size)
             )
         except Exception as e:
             logger.error(f"Error parsing orderbook for {market_id}: {e}")
