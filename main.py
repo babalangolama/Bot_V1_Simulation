@@ -714,8 +714,8 @@ class TradingBot:
         Place rebalancing order to maintain inventory balance (Maker Strategy)
         
         Priority: If imbalance > 0.5 shares, focus on bringing inventory back to balance
-        The next order's price must be calculated using Actual Entry Cost of already held shares
-        to ensure final set cost is < 1.00
+        The next order's price must be calculated using Weighted Average Entry Cost of already held shares
+        to ensure final set cost is < 0.99 (Weighted Average Golden Rule)
         
         Args:
             limit_price_YES: Limit bid price for YES token (2-decimal precision)
@@ -728,7 +728,11 @@ class TradingBot:
         Returns:
             True if order placed, False otherwise
         """
-        # CRITICAL: Use real inventory (already synced from API in execute_trading_cycle)
+        # CRITICAL: Initialize variables at the start to prevent UnboundLocalError
+        needed_shares = 0.0
+        order_size_shares = 0.0
+        
+        # CRITICAL: Use real inventory (already synced from blockchain in execute_trading_cycle)
         yes_shares = self.inventory["YES"]
         no_shares = self.inventory["NO"]
         
@@ -740,8 +744,6 @@ class TradingBot:
             logger.debug(f"[INVENTORY] Balanced (imbalance: {real_imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
             return False
         
-        imbalance = real_imbalance
-        
         # Calculate weighted average entry cost for held shares
         yes_entry_cost = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 and yes_shares > 0 else 0.0
         no_entry_cost = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 and no_shares > 0 else 0.0
@@ -749,7 +751,10 @@ class TradingBot:
         # Determine which side needs rebalancing
         if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
             # We have too many YES - need to buy NO to balance
-            # Calculate max price for NO using actual entry cost of YES (with 2-decimal precision)
+            # Calculate needed shares FIRST (before any other logic)
+            needed_shares = yes_shares - no_shares
+            
+            # Calculate max price for NO using weighted average entry cost of YES (with 2-decimal precision)
             if yes_entry_cost > 0:
                 max_price_NO = round(0.99 - yes_entry_cost, 2)
             else:
@@ -759,17 +764,21 @@ class TradingBot:
             # Use the lower of limit price or max price (safety), rounded to 2 decimals
             limit_price_NO = round(min(limit_price_NO, max_price_NO), 2)
             
-            # Safety check: Never buy if sum exceeds 1.00 (with 2-decimal precision)
-            if yes_entry_cost > 0:
-                total_cost = round(yes_entry_cost + limit_price_NO, 2)
-                if total_cost >= 1.00:
-                    logger.warning(
-                        f"[INVENTORY] Rebalancing blocked: YES cost {yes_entry_cost:.2f} + "
-                        f"NO price {limit_price_NO:.2f} = {total_cost:.2f} >= 1.00"
-                    )
-                    return False
+            # CRITICAL: Calculate order size using standardized rebalance sizing (respects 5 shares / $1.05 minimum)
+            import math
+            min_shares_for_usd = math.ceil(1.05 / limit_price_NO)
+            order_size_shares = max(needed_shares, 5.0, min_shares_for_usd)
             
-            # Order size already calculated above for weighted average check
+            # CRITICAL: Check Weighted Average Golden Rule before placing order
+            # Projected_Avg_NO = ((Current_NO * Avg_Cost_NO) + (New_Qty * New_Price_NO)) / (Current_NO + New_Qty)
+            # Rule: Projected_Avg_NO + Current_Avg_YES <= 0.99
+            is_valid, projected_total_cost = self.check_weighted_average_golden_rule("NO", limit_price_NO, order_size_shares)
+            if not is_valid:
+                logger.warning(
+                    f"[SAFEGUARD] Rebalance blocked: Average set cost would exceed 0.99 "
+                    f"(NO @ {limit_price_NO:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
+                )
+                return False
             
             # Check for active orders (order locking)
             if self.has_active_order_for_side("NO"):
@@ -778,8 +787,9 @@ class TradingBot:
             
             logger.info(
                 f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of NO | "
-                f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.2f} vs {no_shares:.2f} NO | "
-                f"Buying NO at {limit_price_NO:.2f} ({order_size_shares:.2f} shares)"
+                f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs {no_shares:.2f} NO | "
+                f"Buying NO at {limit_price_NO:.2f} ({order_size_shares:.2f} shares) | "
+                f"Projected total cost: {projected_total_cost:.2f}"
             )
             
             result = self._place_single_order(
@@ -790,17 +800,19 @@ class TradingBot:
             )
             
             if result:
-                total_cost = round(yes_entry_cost + limit_price_NO, 2)
                 logger.info(
-                    f"[INVENTORY] Rebalancing: {yes_shares:.2f} YES @ {yes_entry_cost:.2f} vs "
-                    f"{no_shares + order_size_shares:.2f} NO @ {limit_price_NO:.2f} | "
-                    f"Total Cost: {total_cost:.2f}"
+                    f"[INVENTORY] Rebalancing order placed: Buying {order_size_shares:.2f} NO @ {limit_price_NO:.2f} | "
+                    f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs {no_shares:.2f} NO | "
+                    f"Projected total cost: {projected_total_cost:.2f}"
                 )
                 return True
             return False
             
         elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
             # We have too many NO - need to buy YES to balance
+            # Calculate needed shares FIRST (before any other logic)
+            needed_shares = no_shares - yes_shares
+            
             # Calculate max price for YES using weighted average entry cost of NO (with 2-decimal precision)
             if no_entry_cost > 0:
                 max_price_YES = round(0.99 - no_entry_cost, 2)
@@ -811,16 +823,18 @@ class TradingBot:
             # Use the lower of limit price or max price (safety), rounded to 2 decimals
             limit_price_YES = round(min(limit_price_YES, max_price_YES), 2)
             
-            # Calculate order size first (needed for weighted average check)
-            target_shares = no_shares  # Aim to match NO shares
-            needed_shares = target_shares - yes_shares
-            order_size_shares = self.calculate_rebalancing_size(needed_shares, limit_price_YES)
+            # CRITICAL: Calculate order size using standardized rebalance sizing (respects 5 shares / $1.05 minimum)
+            import math
+            min_shares_for_usd = math.ceil(1.05 / limit_price_YES)
+            order_size_shares = max(needed_shares, 5.0, min_shares_for_usd)
             
             # CRITICAL: Check Weighted Average Golden Rule before placing order
+            # Projected_Avg_YES = ((Current_YES * Avg_Cost_YES) + (New_Qty * New_Price_YES)) / (Current_YES + New_Qty)
+            # Rule: Projected_Avg_YES + Current_Avg_NO <= 0.99
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("YES", limit_price_YES, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[SAFEGUARD] Rebalancing blocked: Weighted average would exceed 0.99 "
+                    f"[SAFEGUARD] Rebalance blocked: Average set cost would exceed 0.99 "
                     f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
                 )
                 return False
@@ -832,8 +846,9 @@ class TradingBot:
             
             logger.info(
                 f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of YES | "
-                f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.2f} | "
-                f"Buying YES at {limit_price_YES:.2f} ({order_size_shares:.2f} shares)"
+                f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.4f} | "
+                f"Buying YES at {limit_price_YES:.2f} ({order_size_shares:.2f} shares) | "
+                f"Projected total cost: {projected_total_cost:.2f}"
             )
             
             result = self._place_single_order(
@@ -844,12 +859,10 @@ class TradingBot:
             )
             
             if result:
-                # Note: Inventory will be synced from API in next cycle (not manually updated)
-                total_cost = round(no_entry_cost + limit_price_YES, 2)
                 logger.info(
                     f"[INVENTORY] Rebalancing order placed: Buying {order_size_shares:.2f} YES @ {limit_price_YES:.2f} | "
-                    f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.2f} | "
-                    f"Total Cost: {total_cost:.2f}"
+                    f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.4f} | "
+                    f"Projected total cost: {projected_total_cost:.2f}"
                 )
                 return True
             return False
