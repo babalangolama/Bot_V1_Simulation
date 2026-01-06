@@ -220,6 +220,63 @@ class MarketClient:
             logger.error(f"Error canceling order {order_id}: {e}")
             return False
     
+    def cancel_all_orders(self, token_ids: Optional[List[str]] = None) -> int:
+        """
+        Cancel all open orders, optionally filtered by token IDs
+        
+        Args:
+            token_ids: Optional list of token IDs to filter orders. If None, cancels all orders.
+            
+        Returns:
+            Number of orders successfully canceled
+        """
+        try:
+            # Get all open orders
+            open_orders = self.get_open_orders()
+            if not open_orders:
+                logger.debug("No open orders to cancel")
+                return 0
+            
+            # Filter by token IDs if provided
+            orders_to_cancel = []
+            if token_ids:
+                for order in open_orders:
+                    order_token_id = order.get("token_id") or order.get("tokenId")
+                    if order_token_id in token_ids:
+                        orders_to_cancel.append(order)
+            else:
+                orders_to_cancel = open_orders
+            
+            if not orders_to_cancel:
+                logger.debug("No orders matching token filter to cancel")
+                return 0
+            
+            logger.warning(f"PANIC CANCEL: Canceling {len(orders_to_cancel)} open orders...")
+            
+            canceled_count = 0
+            failed_count = 0
+            
+            for order in orders_to_cancel:
+                order_id = order.get("order_id") or order.get("id") or order.get("orderId")
+                if order_id:
+                    if self.cancel_order(order_id):
+                        canceled_count += 1
+                    else:
+                        failed_count += 1
+                else:
+                    logger.warning(f"Order missing ID: {order}")
+                    failed_count += 1
+            
+            logger.info(
+                f"Cancel operation complete: {canceled_count} canceled, {failed_count} failed"
+            )
+            
+            return canceled_count
+            
+        except Exception as e:
+            logger.error(f"Error in cancel_all_orders: {e}", exc_info=True)
+            return 0
+    
     def get_open_orders(self, market_id: Optional[str] = None) -> List[Dict]:
         """
         Get all open orders, optionally filtered by market
@@ -346,4 +403,76 @@ class MarketClient:
             
             logger.warning("Could not fetch USDC balance, returning 0")
             return 0.0
+    
+    def merge_positions(self, yes_token_id: str, no_token_id: str, quantity: float) -> bool:
+        """
+        Merge YES and NO shares back to USDC by selling complete sets
+        
+        In Polymarket, YES + NO shares = 1.0 (complete set) = $1.00 USDC
+        This method sells complete sets to convert shares back to USDC
+        
+        Args:
+            yes_token_id: YES token identifier
+            no_token_id: NO token identifier
+            quantity: Number of complete sets to merge (min of YES and NO shares)
+            
+        Returns:
+            True if merge successful, False otherwise
+        """
+        try:
+            if quantity <= 0:
+                logger.warning("Cannot merge zero or negative quantity")
+                return False
+            
+            # Get current prices for YES and NO
+            yes_bid_ask = self.get_best_bid_ask(yes_token_id)
+            no_bid_ask = self.get_best_bid_ask(no_token_id)
+            
+            if not yes_bid_ask or not no_bid_ask:
+                logger.error("Cannot get orderbook prices for merging")
+                return False
+            
+            # For selling, we use the bid price (what buyers are willing to pay)
+            yes_bid_price, _, _, _ = yes_bid_ask
+            no_bid_price, _, _, _ = no_bid_ask
+            
+            # Calculate total value we'll receive
+            total_value = (yes_bid_price + no_bid_price) * quantity
+            
+            logger.info(
+                f"Merging {quantity:.2f} complete sets: "
+                f"YES @ {yes_bid_price:.4f} + NO @ {no_bid_price:.4f} = ${total_value:.2f}"
+            )
+            
+            # Sell YES shares at bid price
+            yes_result = self.place_limit_order(
+                yes_token_id,
+                "SELL",
+                yes_bid_price,
+                quantity
+            )
+            
+            # Sell NO shares at bid price
+            no_result = self.place_limit_order(
+                no_token_id,
+                "SELL",
+                no_bid_price,
+                quantity
+            )
+            
+            if yes_result and no_result:
+                logger.info(
+                    f"Successfully merged {quantity:.2f} complete sets, "
+                    f"expected value: ${total_value:.2f}"
+                )
+                return True
+            else:
+                logger.warning(
+                    f"Partial merge: YES={yes_result is not None}, NO={no_result is not None}"
+                )
+                return False
+                
+        except Exception as e:
+            logger.error(f"Error merging positions: {e}", exc_info=True)
+            return False
 
