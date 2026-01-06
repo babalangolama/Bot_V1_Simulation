@@ -483,13 +483,15 @@ class MarketClient:
         from urllib.parse import urlencode
         return urlencode(params)
     
-    def get_active_markets_gamma(self, max_markets: int = 1000) -> List[Dict]:
+    def get_active_markets_gamma(self, max_markets: int = 1000, search_query: Optional[str] = None) -> List[Dict]:
         """
         Fetch ACTIVE markets from Gamma API (gamma-api.polymarket.com)
         This is the correct API for market discovery (CLOB API doesn't support filtering)
+        Supports server-side search to filter markets by query string
         
         Args:
             max_markets: Maximum number of markets to fetch (default: 1000)
+            search_query: Optional search query string (e.g., "BTC", "Bitcoin") for server-side filtering
             
         Returns:
             List of market dictionaries from Gamma API
@@ -499,7 +501,8 @@ class MarketClient:
         limit = 100  # Gamma API typically returns 100 per page
         page_count = 0
         
-        logger.info(f"Fetching active markets from Gamma API (max {max_markets} markets)...")
+        search_str = f" with search query '{search_query}'" if search_query else ""
+        logger.info(f"Fetching active markets from Gamma API{search_str} (max {max_markets} markets)...")
         
         # Try different Gamma API endpoints
         endpoints = [
@@ -518,6 +521,9 @@ class MarketClient:
                     'limit': 1,
                     'offset': 0
                 }
+                if search_query:
+                    test_params['q'] = search_query
+                
                 response = requests.get(endpoint, params=test_params, timeout=10)
                 if response.status_code == 200:
                     base_url = endpoint
@@ -543,7 +549,15 @@ class MarketClient:
                     'offset': offset
                 }
                 
-                logger.debug(f"Fetching Gamma API page {page_count} (offset={offset}, limit={limit})...")
+                # Add search query if provided (server-side filtering)
+                if search_query:
+                    params['q'] = search_query
+                    logger.debug(
+                        f"Fetching Gamma API page {page_count} "
+                        f"(offset={offset}, limit={limit}, search='{search_query}')..."
+                    )
+                else:
+                    logger.debug(f"Fetching Gamma API page {page_count} (offset={offset}, limit={limit})...")
                 
                 response = requests.get(base_url, params=params, timeout=30)
                 response.raise_for_status()

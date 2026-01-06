@@ -114,10 +114,15 @@ class MarketScanner:
                     found_fields.append(f"market.{field}='{value}'")
         
         # Check for Bitcoin keyword (case insensitive)
-        # User says market name is like "Bitcoin Up or Down"
-        # So we specifically look for "bitcoin" (case insensitive)
+        # User says market name is like "Bitcoin Up or Down" or "BTC Up or Down"
+        # So we specifically look for "bitcoin" or "btc" (case insensitive)
         text_lower = text_to_search.lower()
-        is_btc = "bitcoin" in text_lower or "btc" in text_lower
+        # Aggressive matching: look for "bitcoin", "btc", or "up or down" (common in 15-min markets)
+        is_btc = (
+            "bitcoin" in text_lower or 
+            "btc" in text_lower or
+            ("up or down" in text_lower and ("bitcoin" in text_lower or "btc" in text_lower))
+        )
         
         # Get a readable market identifier for logging
         market_id = market.get("id") or market.get("market_id") or "unknown"
@@ -407,22 +412,46 @@ class MarketScanner:
     
     def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
-        Fetch all ACTIVE markets using Gamma API (not CLOB API)
-        Gamma API supports active/closed filtering, CLOB API does not
+        Fetch ACTIVE BTC markets using Gamma API with server-side search
+        Uses targeted search queries to find BTC markets quickly instead of paginating through all markets
         
         Args:
             max_markets: Maximum number of markets to check (default: 1000)
             
         Returns:
-            List of all active market dictionaries (NO SLICING - return all fetched)
+            List of active BTC market dictionaries
         """
-        logger.info(f"Fetching active markets from Gamma API (max {max_markets} markets)...")
+        all_markets = []
         
-        # Use Gamma API for market discovery (supports active filtering)
-        all_markets = self.market_client.get_active_markets_gamma(max_markets=max_markets)
+        # Strategy: Use server-side search to target BTC markets directly
+        # Try "BTC" first (more specific, likely to match 15-min markets)
+        logger.info("Searching Gamma API for BTC markets with query 'BTC'...")
+        btc_markets = self.market_client.get_active_markets_gamma(
+            max_markets=max_markets,
+            search_query="BTC"
+        )
         
-        logger.info(f"Fetched {len(all_markets)} total active markets from Gamma API")
-        # DO NOT SLICE - return all fetched markets
+        if btc_markets:
+            logger.info(f"Found {len(btc_markets)} markets with 'BTC' search query")
+            all_markets.extend(btc_markets)
+        
+        # If we didn't get enough results or want to be thorough, try "Bitcoin" as well
+        if len(all_markets) < 50:  # If we got very few results, try broader search
+            logger.info("Searching Gamma API for Bitcoin markets with query 'Bitcoin'...")
+            bitcoin_markets = self.market_client.get_active_markets_gamma(
+                max_markets=max_markets,
+                search_query="Bitcoin"
+            )
+            
+            if bitcoin_markets:
+                logger.info(f"Found {len(bitcoin_markets)} markets with 'Bitcoin' search query")
+                # Merge results, avoiding duplicates
+                existing_ids = {m.get("id") for m in all_markets if m.get("id")}
+                for market in bitcoin_markets:
+                    if market.get("id") not in existing_ids:
+                        all_markets.append(market)
+        
+        logger.info(f"Fetched {len(all_markets)} total BTC/Bitcoin markets from Gamma API (server-side search)")
         return all_markets
     
     def filter_btc_markets(self, markets: List[Dict]) -> List[Dict]:
