@@ -525,15 +525,15 @@ class TradingBot:
         # CRITICAL: Ensure price is exactly 2 decimals
         final_price = round(float(price), 2)
         
-            # CRITICAL: Check Weighted Average Golden Rule before placing order
-            # This ensures the projected weighted average cost stays <= 0.99 (1% minimum profit)
-            is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
-            if not is_valid:
-                logger.warning(
-                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
-                    f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
-                )
-                return False
+        # CRITICAL: Check Weighted Average Golden Rule before placing order
+        # This ensures the projected weighted average cost stays <= 0.99 (1% minimum profit)
+        is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
+        if not is_valid:
+            logger.warning(
+                f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
+                f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
+            )
+            return False
         
         logger.info(
             f"Placing {side} order: {size:.2f} shares at {final_price:.2f} "
