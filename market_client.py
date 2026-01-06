@@ -2,22 +2,19 @@
 Market Client Wrapper for py-clob-client
 Handles connection, orderbook fetching, and order placement
 """
+import os
 import logging
 import requests
 from typing import Dict, Optional, List, Tuple
+from dotenv import load_dotenv
 from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import ApiCreds
 from py_clob_client.constants import POLYGON
 from web3 import Web3
 from eth_account import Account
-from config import (
-    PRIVATE_KEY,
-    POLYMARKET_API_KEY,
-    POLYMARKET_SECRET,
-    POLYMARKET_PASSPHRASE,
-    POLYGON_RPC_URL,
-    CHAIN_ID
-)
+
+# Load environment variables
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -29,56 +26,51 @@ class MarketClient:
     def __init__(self):
         """Initialize the ClobClient with L2 authentication"""
         try:
-            # Initialize ClobClient
+            # Read credentials directly from .env using os.getenv()
+            self.private_key = os.getenv("PRIVATE_KEY")
+            if not self.private_key:
+                raise ValueError("PRIVATE_KEY not found in .env file")
+            
+            api_key = os.getenv("POLYMARKET_API_KEY")
+            api_secret = os.getenv("POLYMARKET_SECRET")
+            api_passphrase = os.getenv("POLYMARKET_PASSPHRASE")
+            
+            if not all([api_key, api_secret, api_passphrase]):
+                raise ValueError("Missing Polymarket API credentials in .env file")
+            
+            # Create ApiCreds object from environment variables
+            # Note: The library uses ApiCreds (not ApiCredentials)
+            creds = ApiCreds(
+                api_key=api_key,
+                api_secret=api_secret,
+                api_passphrase=api_passphrase
+            )
+            
+            # Initialize ClobClient with credentials
+            # Chain ID 137 = Polygon Mainnet
             self.client = ClobClient(
                 host="https://clob.polymarket.com",
-                key=PRIVATE_KEY,
-                chain_id=CHAIN_ID,
+                key=self.private_key,
+                chain_id=137,
+                creds=creds,
                 signature_type=1
             )
             
-            # Set API credentials for L2 authentication
-            # py-clob-client expects an ApiCreds object, not a dictionary
-            if POLYMARKET_API_KEY and POLYMARKET_SECRET and POLYMARKET_PASSPHRASE:
-                # Create ApiCreds object from environment variables
-                try:
-                    creds = ApiCreds(
-                        api_key=POLYMARKET_API_KEY,
-                        api_secret=POLYMARKET_SECRET,
-                        api_passphrase=POLYMARKET_PASSPHRASE
-                    )
-                    self.client.set_api_creds(creds)
-                    logger.info("API credentials set from environment variables")
-                except Exception as e:
-                    logger.warning(f"Could not set API credentials from env: {e}")
-                    # Fallback: Try deriving from private key
-                    try:
-                        api_creds = self.client.create_or_derive_api_creds()
-                        self.client.set_api_creds(api_creds)
-                        logger.info("API credentials derived from private key")
-                    except Exception as e2:
-                        logger.error(f"Could not derive API credentials: {e2}")
-                        raise
-            else:
-                # Derive API credentials from private key
-                try:
-                    api_creds = self.client.create_or_derive_api_creds()
-                    self.client.set_api_creds(api_creds)
-                    logger.info("API credentials derived from private key")
-                except Exception as e:
-                    logger.error(f"Could not derive API credentials: {e}")
-                    raise
+            logger.info("API credentials set from environment variables")
+            
+            # Get Polygon RPC URL from .env (fallback to default)
+            polygon_rpc_url = os.getenv("POLYGON_RPC_URL", "https://polygon-rpc.com")
             
             # Initialize Web3 for balance checking
-            self.w3 = Web3(Web3.HTTPProvider(POLYGON_RPC_URL))
+            self.w3 = Web3(Web3.HTTPProvider(polygon_rpc_url))
             if not self.w3.is_connected():
-                logger.warning(f"Could not connect to Polygon RPC: {POLYGON_RPC_URL}")
+                logger.warning(f"Could not connect to Polygon RPC: {polygon_rpc_url}")
             
             # USDC.e token address on Polygon
             self.usdc_address = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
             
             # Get wallet address from private key
-            account = Account.from_key(PRIVATE_KEY)
+            account = Account.from_key(self.private_key)
             self.wallet_address = account.address
             
             logger.info("MarketClient initialized successfully")
