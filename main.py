@@ -1,10 +1,12 @@
 """
 Main execution loop for the Inventory-Aware Market Maker Bot
-Implements "Legging-In" Golden Rule Strategy
+Implements "Legging-In" Golden Rule Strategy with Automated Redemption
 """
 import logging
 import time
 import sys
+import json
+import os
 from typing import Optional, Dict, Tuple, List
 from market_client import MarketClient
 from market_scanner import MarketScanner
@@ -1383,6 +1385,12 @@ class TradingBot:
         try:
             while self.running:
                 try:
+                    # Handle market expiry (save to redemption queue)
+                    self.handle_market_expiry()
+                    
+                    # Process pending redemptions (check resolution and redeem)
+                    self.process_pending_redemptions()
+                    
                     # Re-scan market every 5 minutes to stay on current 15m slot
                     now = time.time()
                     if now - last_market_rescan >= market_rescan_interval:

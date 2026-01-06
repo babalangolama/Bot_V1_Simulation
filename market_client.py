@@ -11,6 +11,7 @@ from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import ApiCreds, OrderArgs
 from py_clob_client.constants import POLYGON
 from web3 import Web3
+from web3.middleware import ExtraDataToPOAMiddleware
 from eth_account import Account
 
 # Load environment variables
@@ -995,6 +996,198 @@ class MarketClient:
             
             logger.warning("Could not fetch USDC balance, returning 0")
             return 0.0
+    
+    def check_market_resolution(self, condition_id: str) -> bool:
+        """
+        Check if a market is resolved using Gamma API
+        
+        Args:
+            condition_id: The condition ID to check
+            
+        Returns:
+            True if market is resolved, False otherwise
+        """
+        try:
+            url = "https://gamma-api.polymarket.com/markets"
+            params = {"condition_id": condition_id}
+            
+            response = requests.get(url, params=params, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            
+            # Handle both list and single object responses
+            markets = data if isinstance(data, list) else [data] if data else []
+            
+            for market in markets:
+                # Check for resolution status
+                uma_resolution_status = market.get("umaResolutionStatus") or market.get("uma_resolution_status")
+                resolved = market.get("resolved") or market.get("isResolved", False)
+                
+                # Market is resolved if umaResolutionStatus == "resolved" OR resolved == True
+                if uma_resolution_status == "resolved" or resolved is True:
+                    logger.info(f"[AUTO-REDEEM] Market {condition_id} is resolved (umaResolutionStatus: {uma_resolution_status}, resolved: {resolved})")
+                    return True
+            
+            logger.debug(f"[AUTO-REDEEM] Market {condition_id} not yet resolved")
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking market resolution for {condition_id}: {e}")
+            return False
+    
+    def redeem_condition(self, condition_id: str) -> Optional[str]:
+        """
+        Redeem winning tokens for a resolved condition using CTF contract
+        
+        Args:
+            condition_id: The condition ID to redeem
+            
+        Returns:
+            Transaction hash if successful, None otherwise
+        """
+        try:
+            if not self.w3 or not self.w3.is_connected():
+                logger.error("Web3 not connected - cannot redeem condition")
+                return None
+            
+            # Constants from redeem.py
+            CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+            USDC_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+            PARENT_COLLECTION_ID = "0x0000000000000000000000000000000000000000000000000000000000000000"  # Bytes32 Zero
+            INDEX_SETS = [1, 2]  # Both indices
+            
+            # CTF Contract ABI (redeemPositions)
+            CTF_ABI = [
+                {
+                    "constant": False,
+                    "inputs": [
+                        {"name": "collateralToken", "type": "address"},
+                        {"name": "parentCollectionId", "type": "bytes32"},
+                        {"name": "conditionId", "type": "bytes32"},
+                        {"name": "indexSets", "type": "uint256[]"}
+                    ],
+                    "name": "redeemPositions",
+                    "outputs": [],
+                    "payable": False,
+                    "stateMutability": "nonpayable",
+                    "type": "function"
+                }
+            ]
+            
+            # Create CTF contract instance
+            ctf_contract = self.w3.eth.contract(
+                address=Web3.to_checksum_address(CTF_CONTRACT),
+                abi=CTF_ABI
+            )
+            
+            logger.info(f"[AUTO-REDEEM] Triggered for Condition: {condition_id}")
+            logger.info(f"  Collateral Token: {USDC_CONTRACT}")
+            logger.info(f"  Parent Collection ID: {PARENT_COLLECTION_ID}")
+            logger.info(f"  Index Sets: {INDEX_SETS}")
+            
+            # Get current USDC balance before redemption
+            try:
+                usdc_contract = self.w3.eth.contract(
+                    address=Web3.to_checksum_address(USDC_CONTRACT),
+                    abi=[{
+                        "constant": True,
+                        "inputs": [{"name": "_owner", "type": "address"}],
+                        "name": "balanceOf",
+                        "outputs": [{"name": "balance", "type": "uint256"}],
+                        "type": "function"
+                    }, {
+                        "constant": True,
+                        "inputs": [],
+                        "name": "decimals",
+                        "outputs": [{"name": "", "type": "uint8"}],
+                        "type": "function"
+                    }]
+                )
+                balance_before_raw = usdc_contract.functions.balanceOf(self.wallet_address).call()
+                decimals = usdc_contract.functions.decimals().call()
+                balance_before = balance_before_raw / (10 ** decimals)
+            except Exception as e:
+                logger.warning(f"Could not fetch balance before redemption: {e}")
+                balance_before = 0.0
+                decimals = 6
+            
+            # Build the transaction
+            nonce = self.w3.eth.get_transaction_count(self.wallet_address)
+            
+            # AGGRESSIVE GAS PRICING (+50% boost as specified)
+            current_gas = self.w3.eth.gas_price
+            aggressive_gas_price = int(current_gas * 1.5)  # +50% boost
+            
+            logger.info(f"  ⛽ Current Gas: {current_gas/1e9:.2f} Gwei")
+            logger.info(f"  🚀 Boosting to: {aggressive_gas_price/1e9:.2f} Gwei (+50%)")
+            
+            # Estimate gas
+            try:
+                gas_estimate = ctf_contract.functions.redeemPositions(
+                    Web3.to_checksum_address(USDC_CONTRACT),
+                    PARENT_COLLECTION_ID,
+                    condition_id,
+                    INDEX_SETS
+                ).estimate_gas({'from': self.wallet_address})
+                logger.info(f"  Estimated Gas: {gas_estimate}")
+            except Exception as e:
+                logger.warning(f"  Gas estimation failed: {e}, using default 500000")
+                gas_estimate = 500000
+            
+            # Build transaction
+            redeem_txn = ctf_contract.functions.redeemPositions(
+                Web3.to_checksum_address(USDC_CONTRACT),
+                PARENT_COLLECTION_ID,
+                condition_id,
+                INDEX_SETS
+            ).build_transaction({
+                'from': self.wallet_address,
+                'nonce': nonce,
+                'gas': int(gas_estimate * 1.2),  # Add 20% buffer
+                'gasPrice': aggressive_gas_price
+            })
+            
+            # Sign transaction
+            signed_txn = self.w3.eth.account.sign_transaction(redeem_txn, self.private_key)
+            
+            # Send transaction
+            logger.info("  📤 Sending redemption transaction to blockchain...")
+            tx_hash = self.w3.eth.send_raw_transaction(signed_txn.raw_transaction)
+            tx_hash_hex = tx_hash.hex()
+            
+            logger.info(f"  ✅ Transaction Hash: {tx_hash_hex}")
+            logger.info(f"  🔗 Polygonscan: https://polygonscan.com/tx/{tx_hash_hex}")
+            
+            # Wait for receipt
+            logger.info("  ⏳ Waiting for transaction confirmation...")
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=300)
+            
+            if receipt.status != 1:
+                logger.error(f"  ❌ Transaction failed (status: {receipt.status})")
+                logger.error(f"  Transaction: https://polygonscan.com/tx/{tx_hash_hex}")
+                return None
+            
+            logger.info(f"  ✅ Transaction Confirmed!")
+            logger.info(f"  Block Number: {receipt.blockNumber}")
+            logger.info(f"  Gas Used: {receipt.gasUsed}")
+            
+            # Check final balance and calculate profit
+            try:
+                balance_after_raw = usdc_contract.functions.balanceOf(self.wallet_address).call()
+                balance_after = balance_after_raw / (10 ** decimals)
+                profit = balance_after - balance_before
+                
+                logger.info(f"[FINANCE] Payout Confirmed! Profit from this market: ${profit:.2f}")
+                logger.info(f"  Balance Before: ${balance_before:.2f}")
+                logger.info(f"  Balance After: ${balance_after:.2f}")
+            except Exception as e:
+                logger.warning(f"Could not calculate profit: {e}")
+            
+            return tx_hash_hex
+            
+        except Exception as e:
+            logger.error(f"Error redeeming condition {condition_id}: {e}", exc_info=True)
+            return None
     
     def merge_positions(self, yes_token_id: str, no_token_id: str, quantity: float) -> bool:
         """
