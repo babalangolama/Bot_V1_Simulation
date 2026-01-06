@@ -5,7 +5,7 @@ Implements "Legging-In" Golden Rule Strategy
 import logging
 import time
 import sys
-from typing import Optional, Dict, Tuple
+from typing import Optional, Dict, Tuple, List
 from market_client import MarketClient
 from market_scanner import MarketScanner
 from config import (
