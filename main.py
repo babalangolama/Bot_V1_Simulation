@@ -1019,27 +1019,46 @@ class TradingBot:
             # Calculate real imbalance
             real_imbalance = abs(real_yes_inventory - real_no_inventory)
             
-            # Log sync status
+            # Get USDC balance for concise logging
+            try:
+                usdc_balance = self.market_client.get_collateral_balance()
+            except:
+                usdc_balance = 0.0
+            
+            # Clean, concise sync log (only log if there's a significant change or first sync)
             if abs(old_yes - real_yes_inventory) > 0.01 or abs(old_no - real_no_inventory) > 0.01:
+                # Only warn about mismatch if it's NOT caused by pending orders
+                # (If old inventory + pending = new inventory, it's just an unfilled order, not a real mismatch)
+                yes_mismatch = abs(old_yes - real_yes_inventory) > 0.01
+                no_mismatch = abs(old_no - real_no_inventory) > 0.01
+                
+                # Check if mismatch is due to pending orders (expected behavior)
+                expected_yes = old_yes + pending_yes
+                expected_no = old_no + pending_no
+                is_expected_yes = abs(expected_yes - real_yes_inventory) < 0.01
+                is_expected_no = abs(expected_no - real_no_inventory) < 0.01
+                
+                # Log concise status
                 logger.info(
-                    f"[SYNC] Real Wallet Status -> YES: {real_yes_balance:.2f} (+{pending_yes:.2f} pending) = {real_yes_inventory:.2f} | "
-                    f"NO: {real_no_balance:.2f} (+{pending_no:.2f} pending) = {real_no_inventory:.2f} | "
-                    f"Imbalance: {real_imbalance:.2f}"
+                    f"[SYNC] Wallet Ground Truth: Y={real_yes_inventory:.2f} | N={real_no_inventory:.2f} | "
+                    f"Balance=${usdc_balance:.2f} | Imbalance={real_imbalance:.2f}"
                 )
-                if abs(old_yes - real_yes_inventory) > 0.01:
+                
+                # Only warn if mismatch is NOT expected (not due to pending orders)
+                if yes_mismatch and not is_expected_yes:
                     logger.warning(
-                        f"[SYNC] YES inventory mismatch: Was {old_yes:.2f}, Now {real_yes_inventory:.2f} "
-                        f"(Diff: {real_yes_inventory - old_yes:.2f})"
+                        f"[SYNC] YES inventory change: {old_yes:.2f} -> {real_yes_inventory:.2f} "
+                        f"(Diff: {real_yes_inventory - old_yes:.2f}, not from pending orders)"
                     )
-                if abs(old_no - real_no_inventory) > 0.01:
+                if no_mismatch and not is_expected_no:
                     logger.warning(
-                        f"[SYNC] NO inventory mismatch: Was {old_no:.2f}, Now {real_no_inventory:.2f} "
-                        f"(Diff: {real_no_inventory - old_no:.2f})"
+                        f"[SYNC] NO inventory change: {old_no:.2f} -> {real_no_inventory:.2f} "
+                        f"(Diff: {real_no_inventory - old_no:.2f}, not from pending orders)"
                     )
             else:
                 logger.debug(
-                    f"[SYNC] Real Wallet Status -> YES: {real_yes_inventory:.2f} | NO: {real_no_inventory:.2f} | "
-                    f"Imbalance: {real_imbalance:.2f}"
+                    f"[SYNC] Wallet Ground Truth: Y={real_yes_inventory:.2f} | N={real_no_inventory:.2f} | "
+                    f"Balance=${usdc_balance:.2f} | Imbalance={real_imbalance:.2f}"
                 )
             
             return True
