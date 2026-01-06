@@ -231,9 +231,9 @@ class MarketClient:
             Order response dictionary with order_id, or None if error
         """
         try:
-            # Round price and size to 4 decimal places for precision
-            # Polymarket typically uses 2-4 decimal places (0.0001 increments)
-            rounded_price = round(float(price), 4)
+            # CRITICAL: Polymarket ONLY accepts prices with 2 decimal places ($0.XX only)
+            # Round prices to 2 decimal places, sizes to 4 decimal places
+            rounded_price = round(float(price), 2)
             rounded_size = round(float(size), 4)
             
             # Validate inputs
@@ -250,11 +250,11 @@ class MarketClient:
             )
             
             # Use create_and_post_order (signs and sends in one go)
-            logger.info(f"Placing {side} order: {rounded_size:.4f} shares at {rounded_price:.4f}")
+            logger.info(f"Placing {side} order: {rounded_size:.4f} shares at {rounded_price:.2f}")
             response = self.client.create_and_post_order(order_args)
             
             if response:
-                logger.info(f"✓ Order placed successfully: {side} {rounded_size:.4f} shares at {rounded_price:.4f}")
+                logger.info(f"✓ Order placed successfully: {side} {rounded_size:.4f} shares at {rounded_price:.2f}")
                 return response
             else:
                 logger.error("Order placement returned None response")

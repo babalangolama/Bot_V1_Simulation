@@ -924,41 +924,30 @@ class TradingBot:
                 else:
                     logger.warning(f"Market ending soon, but allowing final rebalancing (imbalance: {imbalance:.2f})")
             
-            # Step C & D: Balanced Entry or Rebalancing (with order locking)
+            # Step C & D: Balanced Entry or Rebalancing (Maker Strategy with Priority Legging)
+            # CRITICAL: limit_price_YES and limit_price_NO are now defined in function scope
             if yes_shares < 0.01 and no_shares < 0.01:
                 # Step C: Balanced Entry (inventory is 0-0)
                 # Prioritize higher-priced side, but respect order locks
-                if limit_price_YES >= limit_price_NO:
-                    # YES is higher - try YES first if no active order
-                    if not has_yes_order:
-                        self._place_single_order("YES", self.yes_token_id, limit_price_YES)
-                    # Then try NO if no active order
-                    if not has_no_order:
-                        time.sleep(1)  # Small delay between orders
-                        self._place_single_order("NO", self.no_token_id, limit_price_NO)
+                if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
+                    self.place_balanced_entry(limit_price_YES, limit_price_NO, expensive_side)
                 else:
-                    # NO is higher - try NO first if no active order
-                    if not has_no_order:
-                        self._place_single_order("NO", self.no_token_id, limit_price_NO)
-                    # Then try YES if no active order
-                    if not has_yes_order:
-                        time.sleep(1)  # Small delay between orders
-                        self._place_single_order("YES", self.yes_token_id, limit_price_YES)
+                    logger.info("[MAKER] Active Order: Waiting for existing orders to fill or expire...")
             else:
-                # Step D: Rebalancing (Legging-In)
-                # Only rebalance if imbalance > 0.5 shares
+                # Step D: Rebalancing (inventory exists)
                 if imbalance > MAX_IMBALANCE_SHARES:
-                    # Determine which side needs rebalancing
-                    if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
-                        # Need to buy NO - check order lock
-                        if not has_no_order:
-                            self.place_rebalancing_order(limit_price_YES, limit_price_NO)
-                    elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
-                        # Need to buy YES - check order lock
-                        if not has_yes_order:
-                            self.place_rebalancing_order(limit_price_YES, limit_price_NO)
+                    # Prioritize the side that brings balance, but respect order locks
+                    # Use actual entry costs for rebalancing calculation
+                    self.place_rebalancing_order(
+                        limit_price_YES, 
+                        limit_price_NO,
+                        best_bid_YES,
+                        best_ask_YES,
+                        best_bid_NO,
+                        best_ask_NO
+                    )
                 else:
-                    logger.debug(f"Inventory balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
+                    logger.debug(f"[INVENTORY] Balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
         
         except Exception as e:
             logger.error(f"Error in trading cycle: {e}", exc_info=True)
