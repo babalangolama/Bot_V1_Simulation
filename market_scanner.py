@@ -293,13 +293,14 @@ class MarketScanner:
                     logger.debug(f"  Market found but time_remaining is None - skipping")
                     continue
                 
-                # Filter: Market is "Live" if 0 < time_remaining < 20 minutes
+                # Filter: Market is "Live" if 0 < time_remaining <= 15.0 minutes
+                # (15-minute markets last exactly 15 minutes)
                 if time_remaining <= 0:
                     logger.debug(f"  Market found but expired (time_remaining: {time_remaining:.1f} mins <= 0) - skipping zombie")
                     continue
                 
-                if time_remaining >= 20.0:
-                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins >= 20) - skipping")
+                if time_remaining > 15.0:
+                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins > 15.0) - skipping")
                     continue
                 
                 # Valid market found - store it
@@ -407,50 +408,44 @@ class MarketScanner:
             market_id = target_market.get("id") or target_market.get("market_id") or target_market.get("conditionId")
             condition_id = target_market.get("conditionId") or target_market.get("condition_id") or market_id
             
-            # CRITICAL FIX: Extract endDateISO from the MARKET object, NOT the event
-            # The event's endDateISO is set to midnight (00:00) and is WRONG
-            # The market's endDateISO is the true resolution time (e.g., 15:30 UTC)
-            # DO NOT use event_data.get("endDateISO") - ALWAYS use target_market.get("endDateISO")
-            end_date_iso = (
-                target_market.get("endDateISO") or 
-                target_market.get("endDateIso") or 
-                target_market.get("end_date_iso") or
-                target_market.get("endDate") or
-                target_market.get("end_date")
-            )
+            # CRITICAL FIX: Calculate expiry from slug timestamp (Mathematical Expiry)
+            # Gamma API endDateISO fields return "00:00:00" for 15m markets (broken)
+            # For "btc-updown-15m" markets, the source of truth is the timestamp in the slug
+            # Example: slug "btc-updown-15m-1767712500" → start_timestamp = 1767712500
+            # True expiry = start_timestamp + 900 (every 15m market lasts exactly 900 seconds)
             
-            if not end_date_iso:
-                logger.warning(f"Market missing endDateISO: {slug}")
-                # Log what fields are available for debugging
-                logger.debug(f"Available market fields: {list(target_market.keys())}")
+            # Extract timestamp from slug
+            # Format: "btc-updown-15m-{timestamp}"
+            try:
+                # Split by '-' and get the last part (timestamp)
+                slug_parts = slug.split('-')
+                if len(slug_parts) < 4:
+                    logger.warning(f"Invalid slug format: {slug}")
+                    return None
+                
+                start_timestamp = int(slug_parts[-1])  # Last part is the timestamp
+                
+                # Calculate true expiry: start_timestamp + 900 seconds
+                true_expiry_unix = start_timestamp + 900
+                
+                # Convert to UTC datetime
+                end_time = datetime.fromtimestamp(true_expiry_unix, tz=timezone.utc)
+                
+                # Calculate time remaining
+                now_utc = self.get_utc_now()
+                time_remaining_seconds = (end_time - now_utc).total_seconds()
+                time_remaining = time_remaining_seconds / 60.0
+                
+                # Log calculated expiry
+                logger.info(
+                    f"[SCANNER] Calculated Expiry from Slug: {end_time.isoformat()} | "
+                    f"Time Left: {time_remaining:.1f} mins | "
+                    f"(Start: {start_timestamp}, End: {true_expiry_unix})"
+                )
+                
+            except (ValueError, IndexError, TypeError) as e:
+                logger.error(f"Could not extract timestamp from slug '{slug}': {e}")
                 return None
-            
-            # Parse end time (UTC)
-            end_time = self._parse_datetime(end_date_iso)
-            if not end_time:
-                logger.warning(f"Could not parse endDateISO: {end_date_iso}")
-                return None
-            
-            # Calculate time remaining
-            time_remaining = self._calculate_time_remaining(end_time)
-            if time_remaining is None:
-                logger.warning(f"Could not calculate time remaining")
-                return None
-            
-            # DEBUGGING: Log the true market expiry vs event expiry
-            event_end_date = event_data.get("endDateISO") or event_data.get("endDateIso") or "N/A"
-            logger.info(
-                f"[SCANNER] Found true market expiry: {end_time.isoformat()} | "
-                f"Real time left: {time_remaining:.1f} mins | "
-                f"(Event expiry was: {event_end_date})"
-            )
-            
-            # Log clearly: "Checking Market: {slug} | Ends at: {market_end_time} UTC | Remaining: {time_remaining} mins"
-            logger.info(
-                f"Checking Market: {slug} | "
-                f"Ends at: {end_time.isoformat()} UTC | "
-                f"Remaining: {time_remaining:.1f} mins"
-            )
             
             # Extract clobTokenIds (can be JSON string or list)
             clob_token_ids = target_market.get("clobTokenIds") or target_market.get("clob_token_ids")
