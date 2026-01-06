@@ -617,55 +617,9 @@ class TradingBot:
                 )
                 return True
             return False
-        elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
-            # We have too many NO - need to buy YES to balance
-            entry_cost_NO = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else limit_price_NO
-            max_price_YES = 0.99 - entry_cost_NO
-            limit_price_YES = min(limit_price_YES, max_price_YES)
-            
-            # Safety check: Never buy if sum exceeds 1.00
-            if entry_cost_NO + limit_price_YES >= 1.00:
-                logger.warning(f"Rebalancing blocked: NO cost {entry_cost_NO:.4f} + YES price {limit_price_YES:.4f} >= 1.00")
-                return False
-            
-            # Calculate order size to bring closer to balance
-            target_shares = no_shares  # Aim to match NO shares
-            needed_shares = target_shares - yes_shares
-            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_YES))
-            
-            logger.info(
-                f"Rebalancing: {yes_shares:.2f} YES vs {no_shares:.2f} NO (imbalance: {imbalance:.2f}) | "
-                f"Buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
-            )
-            
-            result = self.market_client.place_limit_order(
-                self.yes_token_id,
-                "BUY",
-                limit_price_YES,
-                order_size_shares
-            )
-            
-            if result:
-                order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
-                self.inventory["YES"] += order_size_shares
-                self.entry_costs["YES"] = limit_price_YES
-                
-                # Track active order
-                self.active_orders["YES"] = {
-                    "order_id": order_id,
-                    "timestamp": time.time(),
-                    "token_id": self.yes_token_id
-                }
-                
-                logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f} | Order ID: {order_id}")
-                return True
-            else:
-                logger.error("✗ Rebalancing order failed: YES")
-                return False
-        
-        # Inventory is balanced (imbalance <= 0.5 shares)
-        logger.debug(f"Inventory balanced: YES={yes_shares:.2f}, NO={no_shares:.2f}, imbalance={imbalance:.2f}")
-        return False
+        else:
+            # Inventory is balanced (within tolerance)
+            return False
     
     def get_active_orders_by_side(self) -> Dict[str, List[Dict]]:
         """
