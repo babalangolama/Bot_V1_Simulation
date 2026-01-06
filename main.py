@@ -363,8 +363,8 @@ class TradingBot:
             # Step A: Market Pulse - Get best bids for both sides
             prices = self.get_market_prices()
             if not prices:
-                logger.warning("Could not fetch market prices")
-                return
+                logger.info("Waiting for liquidity...")
+                return  # Continue to next iteration
             
             best_bid_YES, best_bid_NO = prices
             
@@ -455,7 +455,7 @@ class TradingBot:
                                 f"NO: {self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
                             )
                         else:
-                            logger.warning("[Market Pulse] Could not fetch market prices")
+                            logger.info("[Market Pulse] Waiting for liquidity...")
                         
                         last_sum_log_time = current_time
                     
