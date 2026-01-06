@@ -24,7 +24,7 @@ print()
 # ==========================================
 CTF_CONTRACT = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"  # Conditional Tokens Framework
 USDC_CONTRACT = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"  # USDC (Collateral)
-CONDITION_ID = "0x693A18F893FD27112C212FF86649C1D5F70DC0BDCCB25E05D90427E59739FF2A"  # CORRECT from logs
+CONDITION_ID = "0x23F6F4AAEE94F55822E3B528B902E7B0A356777FDB0B3B5BC658AF4C44F7DBD9"  # CORRECT from logs
 PARENT_COLLECTION_ID = "0x0000000000000000000000000000000000000000000000000000000000000000"  # Bytes32 Zero
 INDEX_SETS = [1, 2]  # Both indices (from logs)
 
@@ -184,10 +184,10 @@ try:
     # ==========================================
     current_gas = w3.eth.gas_price
     # Apply a 50% BOOST to ensure we overwrite any stuck low-gas transactions
-    aggressive_gas_price = int(current_gas * 1.50)
+    aggressive_gas_price = int(current_gas * 1.10)
     
     print(f"   ⛽ Current Gas: {current_gas/1e9:.2f} Gwei")
-    print(f"   🚀 Boosting to: {aggressive_gas_price/1e9:.2f} Gwei (+50%) to fix 'underpriced' error")
+    print(f"   🚀 Boosting to: {aggressive_gas_price/1e9:.2f} Gwei (+10%) to fix 'underpriced' error")
     print()
     
     # Estimate gas

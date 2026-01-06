@@ -70,6 +70,9 @@ class MarketClient:
             # USDC.e token address on Polygon
             self.usdc_address = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
             
+            # CTF (Conditional Tokens Framework) Contract Address for ERC1155 token balances
+            self.ctf_contract_address = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+            
             # Get wallet address from private key
             account = Account.from_key(self.private_key)
             self.wallet_address = account.address
@@ -414,53 +417,63 @@ class MarketClient:
     
     def get_token_balance(self, token_id: str) -> float:
         """
-        Get real token balance for a specific token ID from Polymarket API (Ground Truth)
+        Get real token balance for a specific token ID directly from Polygon blockchain (Ground Truth)
+        
+        Uses ERC1155 balanceOf function on CTF contract to fetch actual wallet balance.
         
         Args:
-            token_id: The token identifier (YES or NO token ID)
+            token_id: The token identifier (YES or NO token ID) - very long string that needs to be converted to int
             
         Returns:
-            Token balance as float (number of shares), or 0.0 if error or not found
+            Token balance as float (number of shares), or 0.0 if error
         """
         try:
-            # Try get_balances() which should return a dict of token_id -> balance
-            balances = self.client.get_balances()
+            if not self.w3 or not self.w3.is_connected():
+                logger.error("Web3 not connected - cannot fetch token balance from blockchain")
+                return 0.0
             
-            if balances:
-                # Check if balances is a dict with token_id as key
-                if isinstance(balances, dict):
-                    # Direct lookup by token_id
-                    if token_id in balances:
-                        balance = balances[token_id]
-                        return float(balance) if balance else 0.0
-                    
-                    # Try case-insensitive lookup
-                    token_id_lower = token_id.lower()
-                    for key, value in balances.items():
-                        if str(key).lower() == token_id_lower:
-                            return float(value) if value else 0.0
-                    
-                    # Try looking for token_id in nested structure
-                    for key, value in balances.items():
-                        if isinstance(value, dict) and token_id in value:
-                            return float(value[token_id]) if value[token_id] else 0.0
+            # CTF Contract ABI (minimal - just balanceOf for ERC1155)
+            CTF_ABI = [
+                {
+                    "constant": True,
+                    "inputs": [
+                        {"name": "_owner", "type": "address"},
+                        {"name": "_id", "type": "uint256"}
+                    ],
+                    "name": "balanceOf",
+                    "outputs": [{"name": "balance", "type": "uint256"}],
+                    "type": "function"
+                }
+            ]
             
-            # If get_balances() doesn't work, try alternative methods
-            # Some SDKs use get_balance(token_id) or similar
+            # Create CTF contract instance
+            ctf_contract = self.w3.eth.contract(
+                address=Web3.to_checksum_address(self.ctf_contract_address),
+                abi=CTF_ABI
+            )
+            
+            # CRITICAL: Convert token_id string to integer for ERC1155 balanceOf call
+            # Token IDs in Polymarket are very long strings that represent uint256 values
             try:
-                # Try calling get_balance with token_id if method exists
-                if hasattr(self.client, 'get_balance'):
-                    balance = self.client.get_balance(token_id)
-                    if balance is not None:
-                        return float(balance)
-            except Exception:
-                pass
+                token_id_int = int(token_id)
+            except (ValueError, TypeError):
+                logger.error(f"Could not convert token_id '{token_id}' to integer")
+                return 0.0
             
-            logger.debug(f"Token balance not found for {token_id} in balances response")
-            return 0.0
+            # Call balanceOf(wallet_address, token_id) on ERC1155 contract
+            balance_raw = ctf_contract.functions.balanceOf(
+                Web3.to_checksum_address(self.wallet_address),
+                token_id_int
+            ).call()
+            
+            # Polymarket uses 6 decimals for shares - divide by 1e6 to get float value
+            balance = float(balance_raw) / 1e6
+            
+            logger.debug(f"Token balance for {token_id}: {balance_raw} raw = {balance:.6f} shares")
+            return balance
             
         except Exception as e:
-            logger.error(f"Error fetching token balance for {token_id}: {e}", exc_info=True)
+            logger.error(f"Error fetching token balance from blockchain for {token_id}: {e}", exc_info=True)
             return 0.0
     
     def get_collateral_balance(self) -> float:

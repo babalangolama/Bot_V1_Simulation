@@ -803,9 +803,9 @@ class TradingBot:
     
     def sync_real_inventory(self) -> bool:
         """
-        Sync inventory with real-time API data (Ground Truth)
+        Sync inventory with real-time blockchain data (Ground Truth)
         
-        Fetches actual token balances from Polymarket API and overwrites self.inventory.
+        Fetches actual token balances directly from Polygon blockchain using ERC1155 balanceOf.
         Also accounts for pending limit orders (shares "on the way").
         
         Returns:
@@ -816,7 +816,8 @@ class TradingBot:
                 logger.warning("[SYNC] Cannot sync inventory: Token IDs not set")
                 return False
             
-            # Fetch real balances from API (Ground Truth)
+            # Fetch real balances from blockchain (Ground Truth)
+            # These are the actual wallet balances from the CTF contract
             real_yes_balance = self.market_client.get_token_balance(self.yes_token_id)
             real_no_balance = self.market_client.get_token_balance(self.no_token_id)
             
@@ -1122,6 +1123,9 @@ class TradingBot:
                     # the inventory will become imbalanced on the OTHER side. The next cycle will
                     # detect this imbalance and rebalance in the opposite direction, effectively
                     # "accumulating" sets in blocks of 5 shares. This is acceptable and expected behavior.
+                    #
+                    # GROUND TRUTH: Inventory values are synced from blockchain at cycle start,
+                    # so imbalance calculation uses real wallet balances.
                     if golden_rule_satisfied:
                         # Green Light: Golden Rule satisfied - break balance to accumulate new set
                         if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
