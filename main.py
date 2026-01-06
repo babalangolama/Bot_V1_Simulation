@@ -56,6 +56,13 @@ class TradingBot:
         self.initial_capital = 0.0
         self.current_exposure = 0.0
         
+        # Order tracking (for order locking mechanism)
+        self.active_orders = {
+            "YES": None,  # Dict with order_id, timestamp, token_id
+            "NO": None
+        }
+        self.order_timeout_seconds = 10  # Cancel and refresh after 10 seconds
+        
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
@@ -261,6 +268,56 @@ class TradingBot:
         
         return (limit_price_YES, limit_price_NO)
     
+    def _place_single_order(self, side: str, token_id: str, price: float) -> bool:
+        """
+        Place a single order for a specific side (internal helper)
+        Respects order locking - only places if no active order exists
+        
+        Args:
+            side: "YES" or "NO"
+            token_id: Token ID for the order
+            price: Limit price
+            
+        Returns:
+            True if order placed, False otherwise
+        """
+        # Check order lock
+        if self.has_active_order_for_side(side):
+            logger.debug(f"Order lock active for {side} - skipping new order")
+            return False
+        
+        # Calculate order size
+        order_size_shares = self.calculate_order_size(price)
+        
+        logger.info(f"Placing {side} order: {order_size_shares:.2f} shares at {price:.4f}")
+        
+        result = self.market_client.place_limit_order(
+            token_id,
+            "BUY",
+            price,
+            order_size_shares
+        )
+        
+        if result:
+            order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
+            
+            # Update inventory and entry cost
+            self.inventory[side] += order_size_shares
+            self.entry_costs[side] = price
+            
+            # Track active order
+            self.active_orders[side] = {
+                "order_id": order_id,
+                "timestamp": time.time(),
+                "token_id": token_id
+            }
+            
+            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f} | Order ID: {order_id}")
+            return True
+        else:
+            logger.error(f"✗ Order failed: {side}")
+            return False
+    
     def place_balanced_entry(self, limit_price_YES: float, limit_price_NO: float) -> bool:
         """
         Place balanced entry when inventory is 0-0
@@ -380,6 +437,14 @@ class TradingBot:
                 order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
                 self.inventory["NO"] += order_size_shares
                 self.entry_costs["NO"] = limit_price_NO
+                
+                # Track active order
+                self.active_orders["NO"] = {
+                    "order_id": order_id,
+                    "timestamp": time.time(),
+                    "token_id": self.no_token_id
+                }
+                
                 logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f} | Order ID: {order_id}")
                 return True
             else:
@@ -418,6 +483,14 @@ class TradingBot:
                 order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
                 self.inventory["YES"] += order_size_shares
                 self.entry_costs["YES"] = limit_price_YES
+                
+                # Track active order
+                self.active_orders["YES"] = {
+                    "order_id": order_id,
+                    "timestamp": time.time(),
+                    "token_id": self.yes_token_id
+                }
+                
                 logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f} | Order ID: {order_id}")
                 return True
             else:
@@ -428,15 +501,85 @@ class TradingBot:
         logger.debug(f"Inventory balanced: YES={yes_shares:.2f}, NO={no_shares:.2f}, imbalance={imbalance:.2f}")
         return False
     
+    def get_active_orders_by_side(self) -> Dict[str, List[Dict]]:
+        """
+        Get active orders grouped by side (YES/NO)
+        
+        Returns:
+            Dictionary with 'YES' and 'NO' keys, each containing list of orders for that side
+        """
+        all_orders = self.market_client.get_open_orders()
+        orders_by_side = {"YES": [], "NO": []}
+        
+        for order in all_orders:
+            token_id = order.get("token_id") or order.get("tokenId") or ""
+            if token_id == self.yes_token_id:
+                orders_by_side["YES"].append(order)
+            elif token_id == self.no_token_id:
+                orders_by_side["NO"].append(order)
+        
+        return orders_by_side
+    
+    def check_and_refresh_stale_orders(self, limit_price_YES: float, limit_price_NO: float) -> bool:
+        """
+        Check for stale orders (> 10 seconds old) and refresh them
+        
+        Returns:
+            True if any orders were refreshed, False otherwise
+        """
+        current_time = time.time()
+        orders_by_side = self.get_active_orders_by_side()
+        refreshed = False
+        
+        # Check YES orders
+        for order in orders_by_side["YES"]:
+            order_id = order.get("order_id") or order.get("id") or order.get("orderId")
+            order_time = order.get("created_at") or order.get("timestamp") or current_time
+            
+            # If order is older than timeout, cancel and refresh
+            if isinstance(order_time, (int, float)) and (current_time - order_time) > self.order_timeout_seconds:
+                logger.warning(f"YES order {order_id} is stale (>10s) - canceling and refreshing...")
+                self.market_client.cancel_order(order_id)
+                refreshed = True
+        
+        # Check NO orders
+        for order in orders_by_side["NO"]:
+            order_id = order.get("order_id") or order.get("id") or order.get("orderId")
+            order_time = order.get("created_at") or order.get("timestamp") or current_time
+            
+            # If order is older than timeout, cancel and refresh
+            if isinstance(order_time, (int, float)) and (current_time - order_time) > self.order_timeout_seconds:
+                logger.warning(f"NO order {order_id} is stale (>10s) - canceling and refreshing...")
+                self.market_client.cancel_order(order_id)
+                refreshed = True
+        
+        return refreshed
+    
+    def has_active_order_for_side(self, side: str) -> bool:
+        """
+        Check if there is an active order for a specific side
+        
+        Args:
+            side: "YES" or "NO"
+            
+        Returns:
+            True if active order exists, False otherwise
+        """
+        orders_by_side = self.get_active_orders_by_side()
+        return len(orders_by_side[side]) > 0
+    
     def execute_trading_cycle(self):
         """Execute one cycle of the Golden Rule strategy with all safety filters"""
         try:
-            # Check for open orders - if any exist, wait and skip
-            open_orders = self.market_client.get_open_orders()
-            if open_orders:
-                logger.info(f"Open orders detected ({len(open_orders)} orders) - waiting 5 seconds...")
-                time.sleep(5)
-                return  # No order stacking
+            # Get active orders by side for order locking
+            orders_by_side = self.get_active_orders_by_side()
+            has_yes_order = len(orders_by_side["YES"]) > 0
+            has_no_order = len(orders_by_side["NO"]) > 0
+            
+            # Log active order status
+            yes_status = "Active" if has_yes_order else "None"
+            no_status = "Active" if has_no_order else "None"
+            logger.info(f"[Active Order] YES: {yes_status} | NO: {no_status} | Waiting...")
             
             # Ensure we have a market
             if not self.current_market or not self.yes_token_id or not self.no_token_id:
@@ -469,6 +612,15 @@ class TradingBot:
             # Step B: The Arbitrage Math - Calculate limit prices
             limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
             
+            # Check and refresh stale orders (> 10 seconds)
+            if self.check_and_refresh_stale_orders(limit_price_YES, limit_price_NO):
+                # Re-fetch prices after canceling stale orders
+                time.sleep(1)
+                prices = self.get_market_prices()
+                if prices:
+                    best_bid_YES, best_bid_NO = prices
+                    limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+            
             # FILTER 1: Extreme Price Filter (0.10 - 0.90 range)
             if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
                 return  # Skip this cycle
@@ -484,14 +636,12 @@ class TradingBot:
             imbalance = self.get_inventory_imbalance()
             capital_util = self.get_capital_utilization()
             
-            # Comprehensive status logging
+            # Enhanced logging every cycle
             logger.info(
-                f"[Status] YES: {yes_shares:.2f} @ {limit_price_YES:.4f} | "
-                f"NO: {no_shares:.2f} @ {limit_price_NO:.4f} | "
-                f"Sum: {price_sum:.4f} | Imbalance: {imbalance:.2f}"
+                f"[Inventory] YES: {yes_shares:.2f} | NO: {no_shares:.2f} | Imbalance: {imbalance:.2f}"
             )
             logger.info(
-                f"[Limits] Capital Used: {capital_util:.1f}% | Time Left: {time_remaining_seconds:.0f}s"
+                f"[Pulse] Sum: {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
             )
             
             # FILTER 3: Capital Utilization Limit (85%)
@@ -513,15 +663,39 @@ class TradingBot:
                 else:
                     logger.warning(f"Market ending soon, but allowing final rebalancing (imbalance: {imbalance:.2f})")
             
-            # Step C & D: Balanced Entry or Rebalancing
+            # Step C & D: Balanced Entry or Rebalancing (with order locking)
             if yes_shares < 0.01 and no_shares < 0.01:
                 # Step C: Balanced Entry (inventory is 0-0)
-                self.place_balanced_entry(limit_price_YES, limit_price_NO)
+                # Prioritize higher-priced side, but respect order locks
+                if limit_price_YES >= limit_price_NO:
+                    # YES is higher - try YES first if no active order
+                    if not has_yes_order:
+                        self._place_single_order("YES", self.yes_token_id, limit_price_YES)
+                    # Then try NO if no active order
+                    if not has_no_order:
+                        time.sleep(1)  # Small delay between orders
+                        self._place_single_order("NO", self.no_token_id, limit_price_NO)
+                else:
+                    # NO is higher - try NO first if no active order
+                    if not has_no_order:
+                        self._place_single_order("NO", self.no_token_id, limit_price_NO)
+                    # Then try YES if no active order
+                    if not has_yes_order:
+                        time.sleep(1)  # Small delay between orders
+                        self._place_single_order("YES", self.yes_token_id, limit_price_YES)
             else:
                 # Step D: Rebalancing (Legging-In)
                 # Only rebalance if imbalance > 0.5 shares
                 if imbalance > MAX_IMBALANCE_SHARES:
-                    self.place_rebalancing_order(limit_price_YES, limit_price_NO)
+                    # Determine which side needs rebalancing
+                    if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
+                        # Need to buy NO - check order lock
+                        if not has_no_order:
+                            self.place_rebalancing_order(limit_price_YES, limit_price_NO)
+                    elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
+                        # Need to buy YES - check order lock
+                        if not has_yes_order:
+                            self.place_rebalancing_order(limit_price_YES, limit_price_NO)
                 else:
                     logger.debug(f"Inventory balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
         
@@ -561,26 +735,30 @@ class TradingBot:
                     # Execute trading cycle
                     self.execute_trading_cycle()
                     
-                    # Log sum of Best Bid YES + Best Bid NO every 2 seconds
+                    # Enhanced logging every 2 seconds
                     current_time = time.time()
                     if current_time - last_sum_log_time >= sum_log_interval:
+                        # Get active order status
+                        orders_by_side = self.get_active_orders_by_side()
+                        yes_status = f"Active ({len(orders_by_side['YES'])})" if orders_by_side['YES'] else "None"
+                        no_status = f"Active ({len(orders_by_side['NO'])})" if orders_by_side['NO'] else "None"
+                        
+                        logger.info(f"[Active Order] YES: {yes_status} | NO: {no_status} | Waiting...")
+                        
+                        # Get prices and calculate sum
                         prices = self.get_market_prices()
                         if prices:
                             best_bid_YES, best_bid_NO = prices
                             limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
                             price_sum = limit_price_YES + limit_price_NO
-                            safe_to_trade = price_sum < 0.99
                             
+                            # Log inventory and pulse
+                            imbalance = self.get_inventory_imbalance()
                             logger.info(
-                                f"[Market Pulse] YES Bid: {best_bid_YES:.4f} | NO Bid: {best_bid_NO:.4f} | "
-                                f"Sum: {price_sum:.4f} | "
-                                f"{'✅ Safe to Trade (Sum < 0.99)' if safe_to_trade else '❌ Sum >= 0.99'}"
+                                f"[Inventory] YES: {self.inventory['YES']:.2f} | NO: {self.inventory['NO']:.2f} | Imbalance: {imbalance:.2f}"
                             )
-                            
-                            # Log inventory status
                             logger.info(
-                                f"[Inventory] YES: {self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
-                                f"NO: {self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
+                                f"[Pulse] Sum: {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
                             )
                         else:
                             logger.info("[Market Pulse] Waiting for liquidity...")
