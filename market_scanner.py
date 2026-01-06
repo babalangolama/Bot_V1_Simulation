@@ -7,7 +7,7 @@ import logging
 import json
 import requests
 from typing import Dict, List, Optional, Tuple
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dateutil import parser as date_parser
 from config import MIN_MINUTES_TO_EXPIRY
 
@@ -247,26 +247,30 @@ class MarketScanner:
     
     def find_live_btc_market(self) -> Optional[Dict]:
         """
-        Efficient search using /events endpoint with targeted query
-        Finds live BTC 15-minute market in a single request instead of scanning thousands
+        Optimized discovery: Find active BTC 15-minute market ending in next 0-15 minutes
+        Sorts by endDate (ascending) to find soonest ending markets first
         
         Returns:
             Normalized market dictionary if found, None otherwise
         """
         logger.info("=" * 80)
-        logger.info("TARGETED SEARCH: Looking for live BTC 15-minute market")
-        logger.info("Using /events endpoint with query='btc-updown-15m'")
+        logger.info("OPTIMIZED DISCOVERY: Looking for live BTC 15-minute market")
+        logger.info("Sorting by endDate (ascending) - soonest ending first")
+        logger.info("Target window: 0-15 minutes remaining")
         logger.info("=" * 80)
         
-        # PRIMARY: Try /events endpoint first
+        now_utc = self.get_utc_now()
+        target_window_end = now_utc + timedelta(minutes=15)
+        
+        # PRIMARY: Try /events endpoint with full title query
         events_endpoint = "https://gamma-api.polymarket.com/events"
         params = {
-            "query": "btc-updown-15m",
+            "query": "Bitcoin Up or Down",  # Full title for better filtering
             "active": "true",
             "closed": "false",
-            "order": "id",
-            "ascending": "false",  # Get newest events first
-            "limit": 10
+            "order": "endDate",      # Sort by when they end
+            "ascending": "true",     # Soonest ending first
+            "limit": 50              # Fetch enough to skip potential zombies
         }
         
         # Log the URL being called
@@ -293,6 +297,10 @@ class MarketScanner:
             
             logger.info(f"Received {len(events_list)} events from /events endpoint")
             
+            zombie_count = 0
+            future_count = 0
+            slug_mismatch_count = 0
+            
             # Iterate through events and their markets
             for event in events_list:
                 if not isinstance(event, dict):
@@ -316,6 +324,7 @@ class MarketScanner:
                     
                     # STRICT SLUG FILTER: Must contain "btc-updown-15m"
                     if "btc-updown-15m" not in slug.lower():
+                        slug_mismatch_count += 1
                         logger.debug(f"  Skipped (slug mismatch): '{slug}'")
                         continue
                     
@@ -332,91 +341,105 @@ class MarketScanner:
                         logger.debug(f"  Skipped (no endDateISO): '{slug}'")
                         continue
                     
-                    # Parse end time
+                    # Parse end time (UTC)
                     end_time = self._parse_datetime(end_date_iso)
                     if not end_time:
                         logger.debug(f"  Skipped (invalid endDateISO): '{slug}'")
                         continue
                     
-                    # Calculate time remaining
-                    time_remaining = self._calculate_time_remaining(end_time)
-                    if time_remaining is None:
+                    # TIME CHECK (The Zombie Killer)
+                    # Use current UTC time for comparison
+                    if end_time < now_utc:
+                        # Zombie market - expired but still marked active
+                        zombie_count += 1
+                        time_past = (now_utc - end_time).total_seconds() / 60.0
+                        logger.info(f"  ⚠️  Skipping zombie ending at {end_time.isoformat()} ({time_past:.1f} mins ago)")
                         continue
                     
-                    # TIME CHECK: Strictly want 0 < time_remaining <= 15.0 minutes
-                    if time_remaining <= 0:
-                        logger.debug(f"  Skipped (expired): '{slug}' | Time: {time_remaining:.1f} mins")
+                    # Check if within live trading window: now <= endDate <= (now + 15 minutes)
+                    if now_utc <= end_time <= target_window_end:
+                        # MATCH FOUND! This is our live trading window
+                        time_remaining = self._calculate_time_remaining(end_time)
+                        
+                        # Extract data from nested structure
+                        market_id = market.get("id") or market.get("market_id") or market.get("conditionId")
+                        condition_id = market.get("conditionId") or market.get("condition_id") or market_id
+                        
+                        # Extract clobTokenIds (can be JSON string or list)
+                        clob_token_ids = market.get("clobTokenIds") or market.get("clob_token_ids")
+                        yes_token_id = None
+                        no_token_id = None
+                        
+                        if clob_token_ids:
+                            try:
+                                # If it's a JSON string, parse it
+                                if isinstance(clob_token_ids, str):
+                                    clob_token_ids = json.loads(clob_token_ids)
+                                
+                                # Extract YES (index 0) and NO (index 1)
+                                if isinstance(clob_token_ids, list):
+                                    if len(clob_token_ids) >= 1:
+                                        yes_token_id = clob_token_ids[0]
+                                    if len(clob_token_ids) >= 2:
+                                        no_token_id = clob_token_ids[1]
+                            except (json.JSONDecodeError, TypeError, IndexError) as e:
+                                logger.debug(f"Could not parse clobTokenIds: {e}")
+                        
+                        # If token IDs not found in clobTokenIds, try other fields
+                        if not yes_token_id or not no_token_id:
+                            yes_token_id, no_token_id = self._extract_token_ids(market)
+                        
+                        if not yes_token_id or not no_token_id:
+                            logger.warning(f"  Skipped (missing token IDs): '{slug}'")
+                            continue
+                        
+                        # Build normalized market
+                        normalized = {
+                            "id": market_id,
+                            "condition_id": condition_id,
+                            "slug": slug,
+                            "end_time": end_time,
+                            "end_date_iso": end_time.isoformat(),
+                            "yes_token_id": yes_token_id,
+                            "no_token_id": no_token_id,
+                            "question": market.get("question") or market.get("title") or market.get("name") or event_title,
+                            "title": market.get("title") or market.get("question") or market.get("name") or event_title,
+                            "active": market.get("active", True),
+                            "closed": market.get("closed", False),
+                            "_raw": market
+                        }
+                        
+                        logger.info("=" * 80)
+                        logger.info(f"✓✓✓ LIVE MARKET FOUND! ✓✓✓")
+                        logger.info(f"  Market ID: {market_id}")
+                        logger.info(f"  Condition ID: {condition_id}")
+                        logger.info(f"  Slug: {slug}")
+                        logger.info(f"  Question: {normalized['question']}")
+                        logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
+                        logger.info(f"  End Time: {end_time.isoformat()}")
+                        logger.info(f"  YES Token ID: {yes_token_id}")
+                        logger.info(f"  NO Token ID: {no_token_id}")
+                        logger.info("=" * 80)
+                        logger.info(f"Scan Summary: Zombies: {zombie_count} | Future: {future_count} | Slug Mismatch: {slug_mismatch_count}")
+                        logger.info("=" * 80)
+                        
+                        self.last_scan_time = self.get_utc_now()
+                        return normalized
+                    
+                    elif end_time > target_window_end:
+                        # Future market - ending in more than 15 minutes
+                        future_count += 1
+                        time_remaining = self._calculate_time_remaining(end_time)
+                        logger.info(f"  ⏭️  Skipping future ending in {time_remaining:.1f} mins (at {end_time.isoformat()})")
+                        # Continue searching - might find one in our window
                         continue
-                    
-                    if time_remaining > 15.0:
-                        logger.debug(f"  Skipped (future): '{slug}' | Time: {time_remaining:.1f} mins > 15.0")
-                        continue
-                    
-                    # MATCH! This is our live market
-                    # Extract data from nested structure
-                    market_id = market.get("id") or market.get("market_id") or market.get("conditionId")
-                    condition_id = market.get("conditionId") or market.get("condition_id") or market_id
-                    
-                    # Extract clobTokenIds (can be JSON string or list)
-                    clob_token_ids = market.get("clobTokenIds") or market.get("clob_token_ids")
-                    yes_token_id = None
-                    no_token_id = None
-                    
-                    if clob_token_ids:
-                        try:
-                            # If it's a JSON string, parse it
-                            if isinstance(clob_token_ids, str):
-                                clob_token_ids = json.loads(clob_token_ids)
-                            
-                            # Extract YES (index 0) and NO (index 1)
-                            if isinstance(clob_token_ids, list):
-                                if len(clob_token_ids) >= 1:
-                                    yes_token_id = clob_token_ids[0]
-                                if len(clob_token_ids) >= 2:
-                                    no_token_id = clob_token_ids[1]
-                        except (json.JSONDecodeError, TypeError, IndexError) as e:
-                            logger.debug(f"Could not parse clobTokenIds: {e}")
-                    
-                    # If token IDs not found in clobTokenIds, try other fields
-                    if not yes_token_id or not no_token_id:
-                        yes_token_id, no_token_id = self._extract_token_ids(market)
-                    
-                    if not yes_token_id or not no_token_id:
-                        logger.warning(f"  Skipped (missing token IDs): '{slug}'")
-                        continue
-                    
-                    # Build normalized market
-                    normalized = {
-                        "id": market_id,
-                        "condition_id": condition_id,
-                        "slug": slug,
-                        "end_time": end_time,
-                        "end_date_iso": end_time.isoformat(),
-                        "yes_token_id": yes_token_id,
-                        "no_token_id": no_token_id,
-                        "question": market.get("question") or market.get("title") or market.get("name") or event_title,
-                        "title": market.get("title") or market.get("question") or market.get("name") or event_title,
-                        "active": market.get("active", True),
-                        "closed": market.get("closed", False),
-                        "_raw": market
-                    }
-                    
-                    logger.info("=" * 80)
-                    logger.info(f"✓✓✓ TARGET LOCKED! ✓✓✓")
-                    logger.info(f"  Market ID: {market_id}")
-                    logger.info(f"  Slug: {slug}")
-                    logger.info(f"  Question: {normalized['question']}")
-                    logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
-                    logger.info(f"  YES Token ID: {yes_token_id}")
-                    logger.info(f"  NO Token ID: {no_token_id}")
-                    logger.info(f"  End Time: {end_time.isoformat()}")
-                    logger.info("=" * 80)
-                    
-                    self.last_scan_time = self.get_utc_now()
-                    return normalized
             
             # No match found in events
-            logger.warning("No live BTC 15-minute market found in events - trying fallback")
+            logger.warning("=" * 80)
+            logger.warning(f"No live market found in 0-15 minute window")
+            logger.warning(f"Scan Summary: Zombies: {zombie_count} | Future: {future_count} | Slug Mismatch: {slug_mismatch_count}")
+            logger.warning("Trying fallback to /markets endpoint...")
+            logger.warning("=" * 80)
             return self._fallback_markets_search()
             
         except requests.exceptions.RequestException as e:
@@ -430,23 +453,27 @@ class MarketScanner:
     
     def _fallback_markets_search(self) -> Optional[Dict]:
         """
-        Fallback: Try /markets endpoint with same query if /events fails
+        Fallback: Try /markets endpoint with same query and endDate sorting if /events fails
         
         Returns:
             Normalized market dictionary if found, None otherwise
         """
         logger.info("=" * 80)
         logger.info("FALLBACK: Trying /markets endpoint with query='btc-updown-15m'")
+        logger.info("Sorting by endDate (ascending) - soonest ending first")
         logger.info("=" * 80)
+        
+        now_utc = self.get_utc_now()
+        target_window_end = now_utc + timedelta(minutes=15)
         
         markets_endpoint = "https://gamma-api.polymarket.com/markets"
         params = {
             "query": "btc-updown-15m",
             "active": "true",
             "closed": "false",
-            "order": "id",
-            "ascending": "false",
-            "limit": 10
+            "order": "endDate",      # Sort by when they end
+            "ascending": "true",     # Soonest ending first
+            "limit": 50              # Fetch enough to skip potential zombies
         }
         
         # Log the URL being called
@@ -473,6 +500,9 @@ class MarketScanner:
             
             logger.info(f"Received {len(markets_list)} markets from /markets endpoint")
             
+            zombie_count = 0
+            future_count = 0
+            
             # Process each market
             for market in markets_list:
                 if not isinstance(market, dict):
@@ -490,27 +520,45 @@ class MarketScanner:
                 if "btc-updown-15m" not in slug.lower():
                     continue
                 
-                # Calculate time remaining
-                time_remaining = self._calculate_time_remaining(end_time)
-                if time_remaining is None:
+                # TIME CHECK (The Zombie Killer)
+                if end_time < now_utc:
+                    # Zombie market
+                    zombie_count += 1
+                    time_past = (now_utc - end_time).total_seconds() / 60.0
+                    logger.info(f"  ⚠️  Skipping zombie ending at {end_time.isoformat()} ({time_past:.1f} mins ago)")
                     continue
                 
-                # TIME CHECK: Strictly want 0 < time_remaining <= 15.0 minutes
-                if time_remaining <= 0 or time_remaining > 15.0:
+                # Check if within live trading window: now <= endDate <= (now + 15 minutes)
+                if now_utc <= end_time <= target_window_end:
+                    # MATCH!
+                    time_remaining = self._calculate_time_remaining(end_time)
+                    
+                    logger.info("=" * 80)
+                    logger.info(f"✓✓✓ LIVE MARKET FOUND (Fallback)! ✓✓✓")
+                    logger.info(f"  Market ID: {normalized['id']}")
+                    logger.info(f"  Slug: {slug}")
+                    logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
+                    logger.info(f"  End Time: {end_time.isoformat()}")
+                    logger.info(f"  YES Token ID: {normalized['yes_token_id']}")
+                    logger.info(f"  NO Token ID: {normalized['no_token_id']}")
+                    logger.info("=" * 80)
+                    logger.info(f"Scan Summary: Zombies: {zombie_count} | Future: {future_count}")
+                    logger.info("=" * 80)
+                    
+                    self.last_scan_time = self.get_utc_now()
+                    return normalized
+                
+                elif end_time > target_window_end:
+                    # Future market
+                    future_count += 1
+                    time_remaining = self._calculate_time_remaining(end_time)
+                    logger.info(f"  ⏭️  Skipping future ending in {time_remaining:.1f} mins (at {end_time.isoformat()})")
                     continue
-                
-                # MATCH!
-                logger.info("=" * 80)
-                logger.info(f"✓✓✓ TARGET LOCKED (Fallback)! ✓✓✓")
-                logger.info(f"  Market ID: {normalized['id']}")
-                logger.info(f"  Slug: {slug}")
-                logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
-                logger.info("=" * 80)
-                
-                self.last_scan_time = self.get_utc_now()
-                return normalized
             
-            logger.warning("No live BTC 15-minute market found in fallback search")
+            logger.warning("=" * 80)
+            logger.warning(f"No live market found in 0-15 minute window (Fallback)")
+            logger.warning(f"Scan Summary: Zombies: {zombie_count} | Future: {future_count}")
+            logger.warning("=" * 80)
             return None
             
         except Exception as e:
