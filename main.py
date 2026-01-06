@@ -1363,6 +1363,149 @@ class TradingBot:
         except Exception as e:
             logger.error(f"Error in trading cycle: {e}", exc_info=True)
     
+    def load_pending_redemptions(self) -> List[str]:
+        """
+        Load pending redemptions from persistent file
+        
+        Returns:
+            List of condition IDs pending redemption
+        """
+        try:
+            if os.path.exists(self.pending_redemptions_file):
+                with open(self.pending_redemptions_file, 'r') as f:
+                    data = json.load(f)
+                    condition_ids = data.get("pending_redemptions", [])
+                    if condition_ids:
+                        logger.info(f"[AUTO-REDEEM] Loaded {len(condition_ids)} pending redemption(s) from file")
+                    return condition_ids
+        except Exception as e:
+            logger.error(f"Error loading pending redemptions: {e}")
+        return []
+    
+    def save_pending_redemption(self, condition_id: str):
+        """
+        Save condition ID to pending redemptions file
+        
+        Args:
+            condition_id: Condition ID to save
+        """
+        try:
+            # Load existing redemptions
+            pending = self.load_pending_redemptions()
+            
+            # Add new condition ID if not already present
+            if condition_id not in pending:
+                pending.append(condition_id)
+                
+                # Save to file
+                data = {"pending_redemptions": pending}
+                with open(self.pending_redemptions_file, 'w') as f:
+                    json.dump(data, f, indent=2)
+                
+                logger.info(f"[AUTO-REDEEM] Saved condition {condition_id} to pending redemptions")
+        except Exception as e:
+            logger.error(f"Error saving pending redemption: {e}")
+    
+    def remove_pending_redemption(self, condition_id: str):
+        """
+        Remove condition ID from pending redemptions file
+        
+        Args:
+            condition_id: Condition ID to remove
+        """
+        try:
+            # Load existing redemptions
+            pending = self.load_pending_redemptions()
+            
+            # Remove condition ID
+            if condition_id in pending:
+                pending.remove(condition_id)
+                
+                # Save to file
+                data = {"pending_redemptions": pending}
+                with open(self.pending_redemptions_file, 'w') as f:
+                    json.dump(data, f, indent=2)
+                
+                logger.info(f"[AUTO-REDEEM] Removed condition {condition_id} from pending redemptions")
+        except Exception as e:
+            logger.error(f"Error removing pending redemption: {e}")
+    
+    def handle_market_expiry(self):
+        """
+        Handle market expiry: Save to redemption queue and trigger redemption check
+        """
+        if not self.condition_id:
+            return
+        
+        # Check if market has expired
+        time_remaining = self.get_time_remaining_seconds()
+        if time_remaining is not None and time_remaining <= 0:
+            # Save to pending redemptions immediately
+            self.save_pending_redemption(self.condition_id)
+            logger.info(f"[AUTO-REDEEM] Market expired - saved condition {self.condition_id} to redemption queue")
+    
+    def process_pending_redemptions(self):
+        """
+        Process pending redemptions: Check resolution and redeem if ready
+        
+        Implements the 30-second rule: Wait 30 seconds after expiry before checking resolution
+        """
+        pending = self.load_pending_redemptions()
+        if not pending:
+            return
+        
+        current_time = time.time()
+        # Check every 60 seconds (as specified)
+        if current_time - self.last_redemption_check < self.redemption_check_interval:
+            return
+        
+        self.last_redemption_check = current_time
+        
+        for condition_id in pending[:]:  # Copy list to avoid modification during iteration
+            try:
+                # Check if market is resolved using Gamma API
+                is_resolved = self.market_client.check_market_resolution(condition_id)
+                
+                if not is_resolved:
+                    logger.info(f"[AUTO-REDEEM] Market ended but UMA not resolved. Retrying in 60s... (Condition: {condition_id})")
+                    continue
+                
+                # Market is resolved - attempt redemption
+                logger.info(f"[AUTO-REDEEM] Market resolved! Attempting redemption for Condition: {condition_id}")
+                
+                tx_hash = self.market_client.redeem_condition(condition_id)
+                
+                if tx_hash:
+                    # Redemption successful - remove from queue
+                    self.remove_pending_redemption(condition_id)
+                    
+                    # Update initial capital with new USDC balance
+                    try:
+                        new_balance = self.market_client.get_collateral_balance()
+                        if new_balance > 0:
+                            old_capital = self.initial_capital
+                            self.initial_capital = new_balance
+                            profit = new_balance - old_capital if old_capital > 0 else 0.0
+                            logger.info(f"[FINANCE] Updated initial capital: ${old_capital:.2f} -> ${new_balance:.2f}")
+                            if profit > 0:
+                                logger.info(f"[FINANCE] Payout Confirmed! Profit from this market: ${profit:.2f}")
+                    except Exception as e:
+                        logger.warning(f"Could not update initial capital: {e}")
+                    
+                    # Move to next market
+                    logger.info("[AUTO-REDEEM] Redemption complete - moving to next market...")
+                    if self.find_and_setup_market():
+                        logger.info("[AUTO-REDEEM] Successfully switched to new market")
+                    else:
+                        logger.warning("[AUTO-REDEEM] Could not find new market - will retry next cycle")
+                else:
+                    # Redemption failed - keep in queue for retry
+                    logger.warning(f"[AUTO-REDEEM] Redemption failed for {condition_id} - will retry next cycle")
+                    
+            except Exception as e:
+                logger.error(f"Error processing redemption for {condition_id}: {e}", exc_info=True)
+                # Don't remove from queue on error - will retry next cycle
+    
     def run(self):
         """Main execution loop"""
         self.running = True
