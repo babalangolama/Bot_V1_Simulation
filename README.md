@@ -8,6 +8,8 @@ A sophisticated algorithmic trading bot that implements a delta-neutral market m
 - **Weighted Average Cost Pricing**: Uses existing inventory to subsidize new positions
 - **Inventory Management**: Automatically rebalances to maintain neutrality
 - **Iceberg Orders**: Executes large positions in small, randomized chunks
+- **Automatic Market Selection**: Scans and selects best markets based on volume, spread, and expiry
+- **Portfolio Management**: Enforces 85% wallet usage limit (keeps 15% safety buffer)
 - **Risk Management**: Time guards, leg risk protection, and stop-loss mechanisms
 
 ## Setup
@@ -40,11 +42,21 @@ A sophisticated algorithmic trading bot that implements a delta-neutral market m
 ## Strategy Overview
 
 The bot operates on the principle of "legging in" to positions by:
-1. Joining the best bid (or crossing spread if urgent rebalance needed)
-2. Calculating weighted average cost before each trade
-3. Executing only if projected package cost < 0.99
-4. Maintaining delta neutrality based on share count
-5. Using small, randomized order sizes to minimize slippage
+1. **Automatic Market Selection**: Scans for best markets (>$10k volume, <$0.05 spread, >24h expiry)
+2. Joining the best bid (or crossing spread if urgent rebalance needed)
+3. Calculating weighted average cost before each trade
+4. Executing only if projected package cost < 0.99
+5. **Portfolio Limit Check**: Blocks new opening orders if they would exceed 85% of wallet balance
+6. Maintaining delta neutrality based on share count
+7. Using small, randomized order sizes to minimize slippage
+
+### Portfolio Management (85% Rule)
+
+The bot enforces a strict 85% portfolio usage limit:
+- **Maximum Exposure**: Uses at most 85% of total USDC wallet balance
+- **Safety Buffer**: Keeps 15% reserved for gas fees and emergencies
+- **Smart Blocking**: Only blocks NEW opening orders, NOT rebalancing or closing orders
+- **Exposure Calculation**: `Current_Exposure = (YES_Shares × Current_Price) + (NO_Shares × Current_Price)`
 
 ## Risk Warnings
 

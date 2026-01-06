@@ -1,86 +1,59 @@
 """
-Market Scanner Module
-Automatically finds the best active markets for trading based on filtering criteria
+BTC 15-Minute Market Scanner
+Specialized scanner for Bitcoin 15-minute price prediction markets
 """
 import logging
 import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone, timedelta
 from market_client import MarketClient
-from config import (
-    MIN_MARKET_VOLUME_USD,
-    MAX_SPREAD_USD,
-    MIN_TIME_TO_EXPIRY_HOURS,
-    PREFERRED_CATEGORIES
-)
+from config import MAX_SPREAD_USD
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 class MarketScanner:
-    """Scans and filters Polymarket markets to find the best trading opportunities"""
+    """Specialized scanner for BTC 15-minute price prediction markets"""
     
     def __init__(self, market_client: MarketClient):
         """
-        Initialize the market scanner
+        Initialize the BTC market scanner
         
         Args:
             market_client: MarketClient instance for API calls
         """
         self.market_client = market_client
         self.last_scan_time = None
-        self.market_cache = []
     
-    def get_market_volume(self, market: Dict) -> float:
+    def is_btc_market(self, market: Dict) -> bool:
         """
-        Extract 24h volume from market data
+        Check if market is a Bitcoin/BTC market
         
         Args:
             market: Market dictionary from API
             
         Returns:
-            Volume in USD, or 0 if not available
+            True if market contains "Bitcoin" or "BTC" in name/description
         """
-        # Try different possible field names for volume
-        volume_fields = [
-            "volume24h",
-            "volume_24h",
-            "volume",
-            "volumeUSD",
-            "volume_usd",
-            "volume24hUSD",
-            "volume_24h_usd"
+        # Check various fields for Bitcoin/BTC keywords
+        search_fields = [
+            "question",
+            "title",
+            "name",
+            "description",
+            "market_question",
+            "market_title"
         ]
         
-        for field in volume_fields:
+        search_text = ""
+        for field in search_fields:
             if field in market:
-                try:
-                    return float(market[field])
-                except (ValueError, TypeError):
-                    continue
+                search_text += " " + str(market[field]).lower()
         
-        # If no volume field found, try to calculate from other metrics
-        # Some APIs provide volume in different formats
-        return 0.0
-    
-    def get_market_category(self, market: Dict) -> Optional[str]:
-        """
-        Extract category from market data
-        
-        Args:
-            market: Market dictionary from API
-            
-        Returns:
-            Category name or None
-        """
-        category_fields = ["category", "group", "marketType", "market_type"]
-        
-        for field in category_fields:
-            if field in market:
-                return str(market[field])
-        
-        return None
+        # Check for Bitcoin or BTC keywords
+        keywords = ["bitcoin", "btc"]
+        return any(keyword in search_text for keyword in keywords)
     
     def get_market_end_time(self, market: Dict) -> Optional[datetime]:
         """
@@ -100,7 +73,9 @@ class MarketScanner:
             "expiresAt",
             "expires_at",
             "expiry",
-            "expiryDate"
+            "expiryDate",
+            "end_date_iso",
+            "endDateISO"
         ]
         
         for field in end_time_fields:
@@ -123,6 +98,93 @@ class MarketScanner:
         
         return None
     
+    def is_market_in_time_window(self, market: Dict) -> bool:
+        """
+        Check if market end time is between NOW and NOW + 20 minutes
+        
+        Args:
+            market: Market dictionary from API
+            
+        Returns:
+            True if market expires within 20 minutes from now
+        """
+        end_time = self.get_market_end_time(market)
+        if not end_time:
+            return False
+        
+        now = datetime.now(timezone.utc)
+        time_until_end = (end_time - now).total_seconds()
+        
+        # Market must end between NOW (0 seconds) and NOW + 20 minutes (1200 seconds)
+        # Also check that market hasn't already ended (time_until_end > 0)
+        return 0 < time_until_end <= 20 * 60
+    
+    def is_market_active(self, market: Dict) -> bool:
+        """
+        Check if market is active and accepting orders
+        
+        Args:
+            market: Market dictionary from API
+            
+        Returns:
+            True if market is active and accepting orders
+        """
+        # Check active status
+        active_fields = ["active", "isActive", "is_active", "status"]
+        for field in active_fields:
+            if field in market:
+                value = market[field]
+                if isinstance(value, bool):
+                    if not value:
+                        return False
+                elif isinstance(value, str):
+                    if value.lower() in ["closed", "inactive", "ended", "resolved"]:
+                        return False
+        
+        # Check if accepting orders
+        order_fields = ["accepting_orders", "acceptingOrders", "canTrade", "can_trade"]
+        for field in order_fields:
+            if field in market:
+                value = market[field]
+                if isinstance(value, bool) and not value:
+                    return False
+                elif isinstance(value, str) and value.lower() == "false":
+                    return False
+        
+        # Default to True if no explicit false flags found
+        return True
+    
+    def get_market_volume(self, market: Dict) -> float:
+        """
+        Extract volume from market data (for ranking)
+        
+        Args:
+            market: Market dictionary from API
+            
+        Returns:
+            Volume in USD, or 0 if not available
+        """
+        volume_fields = [
+            "volume24h",
+            "volume_24h",
+            "volume",
+            "volumeUSD",
+            "volume_usd",
+            "volume24hUSD",
+            "volume_24h_usd",
+            "totalVolume",
+            "total_volume"
+        ]
+        
+        for field in volume_fields:
+            if field in market:
+                try:
+                    return float(market[field])
+                except (ValueError, TypeError):
+                    continue
+        
+        return 0.0
+    
     def get_market_spread(self, market: Dict) -> Optional[float]:
         """
         Get the current spread for a market by fetching orderbook
@@ -133,39 +195,14 @@ class MarketScanner:
         Returns:
             Spread (ask - bid) in USD, or None if unavailable
         """
-        # Get token IDs for YES and NO shares
-        # Polymarket markets have separate tokens for YES and NO
-        # We need to find the token IDs from the market data
-        token_ids = []
+        # Get token IDs from market
+        yes_token_id, no_token_id = self.get_market_token_ids(market)
         
-        # Try to find token IDs in market data
-        if "tokens" in market:
-            for token in market["tokens"]:
-                if isinstance(token, dict) and "token_id" in token:
-                    token_ids.append(token["token_id"])
-                elif isinstance(token, str):
-                    token_ids.append(token)
-        
-        # Alternative: market might have yesTokenId and noTokenId
-        if "yesTokenId" in market:
-            token_ids.append(market["yesTokenId"])
-        if "noTokenId" in market:
-            token_ids.append(market["noTokenId"])
-        
-        # Alternative: market_id might be the base market ID
-        if "market_id" in market:
-            market_id = market["market_id"]
-        elif "id" in market:
-            market_id = market["id"]
-        else:
+        if not yes_token_id:
             return None
         
-        # Try to get orderbook for YES token (usually first token)
-        if token_ids:
-            best_bid_ask = self.market_client.get_best_bid_ask(token_ids[0])
-        else:
-            # Fallback: try using market_id directly
-            best_bid_ask = self.market_client.get_best_bid_ask(market_id)
+        # Try to get orderbook for YES token
+        best_bid_ask = self.market_client.get_best_bid_ask(yes_token_id)
         
         if not best_bid_ask:
             return None
@@ -174,169 +211,6 @@ class MarketScanner:
         spread = best_ask_price - best_bid_price
         
         return spread
-    
-    def filter_markets(self, markets: List[Dict]) -> List[Dict]:
-        """
-        Filter markets based on criteria
-        
-        Args:
-            markets: List of market dictionaries
-            
-        Returns:
-            Filtered list of markets that meet all criteria
-        """
-        filtered = []
-        now = datetime.now(timezone.utc)
-        min_expiry = now + timedelta(hours=MIN_TIME_TO_EXPIRY_HOURS)
-        
-        logger.info(f"Filtering {len(markets)} markets...")
-        
-        for market in markets:
-            try:
-                # Volume check
-                volume = self.get_market_volume(market)
-                if volume < MIN_MARKET_VOLUME_USD:
-                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: volume ${volume:.2f} < ${MIN_MARKET_VOLUME_USD}")
-                    continue
-                
-                # End date check
-                end_time = self.get_market_end_time(market)
-                if not end_time:
-                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: no end time")
-                    continue
-                
-                if end_time < min_expiry:
-                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: expires too soon ({end_time})")
-                    continue
-                
-                # Spread check (fetch orderbook)
-                spread = self.get_market_spread(market)
-                if spread is None:
-                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: no orderbook data")
-                    continue
-                
-                if spread > MAX_SPREAD_USD:
-                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: spread ${spread:.4f} > ${MAX_SPREAD_USD}")
-                    continue
-                
-                # All checks passed
-                filtered.append(market)
-                logger.debug(
-                    f"Market {market.get('id', 'unknown')} passed filters: "
-                    f"volume=${volume:.2f}, spread=${spread:.4f}, "
-                    f"expires={end_time}"
-                )
-                
-            except Exception as e:
-                logger.warning(f"Error filtering market {market.get('id', 'unknown')}: {e}")
-                continue
-        
-        logger.info(f"Filtered to {len(filtered)} markets")
-        return filtered
-    
-    def score_market(self, market: Dict) -> float:
-        """
-        Score a market based on desirability (higher is better)
-        
-        Args:
-            market: Market dictionary
-            
-        Returns:
-            Score (higher is better)
-        """
-        score = 0.0
-        
-        # Volume score (higher volume = higher score)
-        volume = self.get_market_volume(market)
-        score += min(volume / 100000.0, 10.0)  # Cap at 10 points for $100k+ volume
-        
-        # Spread score (tighter spread = higher score)
-        spread = self.get_market_spread(market)
-        if spread is not None:
-            # Invert spread: smaller spread = higher score
-            score += max(0, 10.0 - (spread * 200))  # $0.05 spread = 0 points, $0 spread = 10 points
-        
-        # Category preference
-        category = self.get_market_category(market)
-        if category and category in PREFERRED_CATEGORIES:
-            score += 5.0
-        
-        # Time to expiry (more time = higher score, but not too much)
-        end_time = self.get_market_end_time(market)
-        if end_time:
-            now = datetime.now(timezone.utc)
-            hours_to_expiry = (end_time - now).total_seconds() / 3600
-            # Prefer markets with 24-168 hours (1-7 days) to expiry
-            if 24 <= hours_to_expiry <= 168:
-                score += 5.0
-            elif hours_to_expiry > 168:
-                score += 2.0  # Still good, but less preferred
-        
-        return score
-    
-    def get_best_market(self) -> Optional[Dict]:
-        """
-        Scan markets and return the best one based on filtering and scoring
-        
-        Returns:
-            Best market dictionary or None if no suitable markets found
-        """
-        try:
-            logger.info("Scanning for markets...")
-            
-            # Fetch active markets
-            # Try different API methods
-            markets = []
-            try:
-                markets = self.market_client.get_markets(closed=False, active_only=True)
-            except Exception as e:
-                logger.warning(f"Error with active_only filter: {e}")
-                try:
-                    markets = self.market_client.get_markets()
-                    # Filter out closed markets manually
-                    markets = [m for m in markets if m.get("closed") != True and m.get("active") != False]
-                except Exception as e2:
-                    logger.error(f"Error fetching markets: {e2}")
-                    return None
-            
-            if not markets:
-                logger.warning("No markets returned from API")
-                return None
-            
-            logger.info(f"Fetched {len(markets)} markets from API")
-            
-            # Filter markets
-            filtered = self.filter_markets(markets)
-            
-            if not filtered:
-                logger.warning("No markets passed the filters")
-                return None
-            
-            # Score and sort markets
-            scored_markets = []
-            for market in filtered:
-                score = self.score_market(market)
-                scored_markets.append((score, market))
-            
-            # Sort by score (highest first)
-            scored_markets.sort(key=lambda x: x[0], reverse=True)
-            
-            best_market = scored_markets[0][1]
-            best_score = scored_markets[0][0]
-            
-            logger.info(
-                f"Best market found: {best_market.get('id', 'unknown')} "
-                f"(score: {best_score:.2f}, volume: ${self.get_market_volume(best_market):.2f})"
-            )
-            
-            self.last_scan_time = time.time()
-            self.market_cache = [m[1] for m in scored_markets[:10]]  # Cache top 10
-            
-            return best_market
-            
-        except Exception as e:
-            logger.error(f"Error in get_best_market: {e}", exc_info=True)
-            return None
     
     def get_market_token_ids(self, market: Dict) -> Tuple[Optional[str], Optional[str]]:
         """
@@ -357,12 +231,17 @@ class MarketScanner:
         elif "yes_token_id" in market:
             yes_token_id = market["yes_token_id"]
         elif "tokens" in market:
-            # Assume first token is YES, second is NO
             tokens = market["tokens"]
-            if len(tokens) >= 1:
-                yes_token_id = tokens[0].get("token_id") if isinstance(tokens[0], dict) else tokens[0]
-            if len(tokens) >= 2:
-                no_token_id = tokens[1].get("token_id") if isinstance(tokens[1], dict) else tokens[1]
+            if isinstance(tokens, list) and len(tokens) >= 1:
+                if isinstance(tokens[0], dict):
+                    yes_token_id = tokens[0].get("token_id") or tokens[0].get("id")
+                elif isinstance(tokens[0], str):
+                    yes_token_id = tokens[0]
+            if isinstance(tokens, list) and len(tokens) >= 2:
+                if isinstance(tokens[1], dict):
+                    no_token_id = tokens[1].get("token_id") or tokens[1].get("id")
+                elif isinstance(tokens[1], str):
+                    no_token_id = tokens[1]
         
         if "noTokenId" in market:
             no_token_id = market["noTokenId"]
@@ -370,4 +249,147 @@ class MarketScanner:
             no_token_id = market["no_token_id"]
         
         return (yes_token_id, no_token_id)
-
+    
+    def filter_btc_markets(self, markets: List[Dict]) -> List[Dict]:
+        """
+        Filter markets to only BTC 15-minute markets
+        
+        Args:
+            markets: List of market dictionaries
+            
+        Returns:
+            Filtered list of BTC markets in the time window
+        """
+        filtered = []
+        
+        logger.debug(f"Filtering {len(markets)} markets for BTC 15-minute markets...")
+        
+        for market in markets:
+            try:
+                # Check if BTC market
+                if not self.is_btc_market(market):
+                    continue
+                
+                # Check if in time window (ends within 20 minutes)
+                if not self.is_market_in_time_window(market):
+                    continue
+                
+                # Check if active and accepting orders
+                if not self.is_market_active(market):
+                    continue
+                
+                # Check spread (must be <= MAX_SPREAD_USD)
+                spread = self.get_market_spread(market)
+                if spread is None:
+                    logger.debug(f"Market {market.get('id', 'unknown')} rejected: no orderbook data")
+                    continue
+                
+                if spread > MAX_SPREAD_USD:
+                    logger.debug(
+                        f"Market {market.get('id', 'unknown')} rejected: "
+                        f"spread ${spread:.4f} > ${MAX_SPREAD_USD}"
+                    )
+                    continue
+                
+                # All checks passed
+                filtered.append(market)
+                logger.info(
+                    f"Found BTC 15-min market: {market.get('id', 'unknown')}, "
+                    f"spread=${spread:.4f}, volume=${self.get_market_volume(market):.2f}"
+                )
+                
+            except Exception as e:
+                logger.warning(f"Error filtering market {market.get('id', 'unknown')}: {e}")
+                continue
+        
+        logger.info(f"Filtered to {len(filtered)} BTC 15-minute markets")
+        return filtered
+    
+    def get_best_btc_market(self) -> Optional[Dict]:
+        """
+        Scan for the best BTC 15-minute market
+        
+        Returns:
+            Best market dictionary (highest volume) or None if no suitable markets found
+        """
+        try:
+            logger.info("Scanning for BTC 15-minute markets...")
+            
+            # Fetch all active markets
+            markets = []
+            try:
+                markets = self.market_client.get_markets(closed=False, active_only=True)
+            except Exception as e:
+                logger.warning(f"Error with active_only filter: {e}")
+                try:
+                    markets = self.market_client.get_markets()
+                    # Filter out closed markets manually
+                    markets = [
+                        m for m in markets 
+                        if m.get("closed") != True and m.get("active") != False
+                    ]
+                except Exception as e2:
+                    logger.error(f"Error fetching markets: {e2}")
+                    return None
+            
+            if not markets:
+                logger.warning("No markets returned from API")
+                return None
+            
+            logger.debug(f"Fetched {len(markets)} markets from API")
+            
+            # Filter to BTC 15-minute markets
+            btc_markets = self.filter_btc_markets(markets)
+            
+            if not btc_markets:
+                logger.warning("No BTC 15-minute markets found in time window")
+                return None
+            
+            # If multiple matches, pick the one with highest volume
+            if len(btc_markets) > 1:
+                # Sort by volume (descending)
+                btc_markets.sort(
+                    key=lambda m: self.get_market_volume(m),
+                    reverse=True
+                )
+                logger.info(
+                    f"Multiple BTC markets found, selecting highest volume: "
+                    f"{self.get_market_volume(btc_markets[0]):.2f} USD"
+                )
+            
+            best_market = btc_markets[0]
+            end_time = self.get_market_end_time(best_market)
+            time_until_end = (end_time - datetime.now(timezone.utc)).total_seconds() / 60 if end_time else 0
+            
+            logger.info(
+                f"Best BTC 15-min market found: {best_market.get('id', 'unknown')}, "
+                f"expires in {time_until_end:.1f} minutes, "
+                f"volume=${self.get_market_volume(best_market):.2f}"
+            )
+            
+            self.last_scan_time = time.time()
+            return best_market
+            
+        except Exception as e:
+            logger.error(f"Error in get_best_btc_market: {e}", exc_info=True)
+            return None
+    
+    def is_market_expiring_soon(self, market: Dict, threshold_minutes: float = 2.0) -> bool:
+        """
+        Check if market is expiring soon (within threshold minutes)
+        
+        Args:
+            market: Market dictionary
+            threshold_minutes: Minutes until expiry threshold (default: 2.0)
+            
+        Returns:
+            True if market expires within threshold minutes
+        """
+        end_time = self.get_market_end_time(market)
+        if not end_time:
+            return False
+        
+        now = datetime.now(timezone.utc)
+        time_until_end = (end_time - now).total_seconds() / 60  # Convert to minutes
+        
+        return 0 < time_until_end <= threshold_minutes

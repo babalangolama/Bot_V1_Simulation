@@ -42,12 +42,10 @@ MAX_PORTFOLIO_USAGE_PCT = 0.85  # Maximum 85% of wallet balance can be used for 
 # Strategy Parameters
 STRATEGY_LOOP_INTERVAL_SECONDS = 5  # How often to check and execute strategy
 
-# Market Scanner Parameters
-SCANNER_INTERVAL_SECONDS = 30 * 60  # 30 minutes - how often to scan for new markets
-MIN_MARKET_VOLUME_USD = 10000.0  # Minimum 24h volume in USD
+# Market Scanner Parameters (BTC 15-Minute Markets)
+SCANNER_INTERVAL_SECONDS = 60  # 1 minute - scan frequently for short-term markets
 MAX_SPREAD_USD = 0.05  # Maximum spread between bid and ask
-MIN_TIME_TO_EXPIRY_HOURS = 24  # Minimum hours until market expiry
-PREFERRED_CATEGORIES = ["Crypto", "Politics"]  # Preferred market categories
+MARKET_EXPIRY_WARNING_MINUTES = 2.0  # Warn and switch market if expiring within 2 minutes
 
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")

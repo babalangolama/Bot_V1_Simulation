@@ -11,6 +11,7 @@ from market_scanner import MarketScanner
 from config import (
     STRATEGY_LOOP_INTERVAL_SECONDS,
     SCANNER_INTERVAL_SECONDS,
+    MARKET_EXPIRY_WARNING_MINUTES,
     LOG_LEVEL
 )
 
@@ -139,10 +140,48 @@ class TradingBot:
         
         return entry_price
     
+    def check_market_expiry(self) -> bool:
+        """
+        Check if current market is expiring soon and switch if inventory is clear
+        
+        Returns:
+            True if market was switched, False otherwise
+        """
+        if not self.current_market:
+            return False
+        
+        # Check if market is expiring soon (< 2 minutes)
+        if self.scanner.is_market_expiring_soon(self.current_market, MARKET_EXPIRY_WARNING_MINUTES):
+            logger.warning(
+                f"Current market expiring in < {MARKET_EXPIRY_WARNING_MINUTES} minutes - "
+                f"checking if we can switch..."
+            )
+            
+            # Only switch if inventory is clear
+            if not self.has_active_position():
+                logger.info("Inventory clear - switching to next BTC 15-min market")
+                best_market = self.scanner.get_best_btc_market()
+                if best_market:
+                    new_market_id = best_market.get("id") or best_market.get("market_id")
+                    if new_market_id != self.current_market_id:
+                        return self.switch_market(best_market)
+                    else:
+                        logger.info("Next market is the same - staying put")
+                else:
+                    logger.warning("No next BTC market found")
+            else:
+                logger.warning(
+                    f"Cannot switch - active position detected: "
+                    f"YES={self.strategy.inventory['YES']:.2f}, "
+                    f"NO={self.strategy.inventory['NO']:.2f}"
+                )
+        
+        return False
+    
     def check_and_update_market(self) -> bool:
         """
-        Check if we should update the market (every 30 minutes)
-        Only switch if we don't have an active position
+        Check if we should update the market (every 1 minute for BTC 15-min markets)
+        Also checks for market expiry and switches immediately if inventory is clear
         
         Returns:
             True if market was updated, False otherwise
@@ -150,13 +189,19 @@ class TradingBot:
         now = time.time()
         time_since_last_check = now - self.last_scanner_check
         
-        # Check every SCANNER_INTERVAL_SECONDS
+        # First, check if current market is expiring soon (priority check)
+        if self.current_market:
+            if self.check_market_expiry():
+                self.last_scanner_check = now
+                return True
+        
+        # Check every SCANNER_INTERVAL_SECONDS (1 minute)
         if time_since_last_check < SCANNER_INTERVAL_SECONDS:
             return False
         
-        # Don't switch if we have an active position
+        # Don't switch if we have an active position (unless market is expiring)
         if self.has_active_position():
-            logger.info(
+            logger.debug(
                 f"Skipping market switch - active position detected: "
                 f"YES={self.strategy.inventory['YES']:.2f}, "
                 f"NO={self.strategy.inventory['NO']:.2f}"
@@ -164,11 +209,11 @@ class TradingBot:
             self.last_scanner_check = now  # Update timestamp to avoid constant checks
             return False
         
-        logger.info("Scanning for new markets...")
-        best_market = self.scanner.get_best_market()
+        logger.info("Scanning for new BTC 15-minute markets...")
+        best_market = self.scanner.get_best_btc_market()
         
         if not best_market:
-            logger.warning("No suitable markets found")
+            logger.warning("No suitable BTC 15-minute markets found")
             self.last_scanner_check = now
             return False
         
@@ -180,7 +225,7 @@ class TradingBot:
             return False
         
         # Switch to new market
-        logger.info(f"Found better market: {new_market_id}")
+        logger.info(f"Found new BTC 15-min market: {new_market_id}")
         success = self.switch_market(best_market)
         self.last_scanner_check = now
         return success
@@ -190,13 +235,13 @@ class TradingBot:
         try:
             # Ensure we have a market selected
             if not self.strategy or not self.current_market:
-                logger.warning("No market selected - attempting to find one...")
-                best_market = self.scanner.get_best_market()
+                logger.warning("No market selected - attempting to find BTC 15-min market...")
+                best_market = self.scanner.get_best_btc_market()
                 if best_market:
                     self.switch_market(best_market)
                     self.last_scanner_check = time.time()
                 else:
-                    logger.error("No markets available")
+                    logger.error("No BTC 15-minute markets available")
                     return
             
             # Check if market is too close to end
@@ -277,10 +322,10 @@ class TradingBot:
         logger.info("Starting trading bot...")
         
         # Initial market selection
-        logger.info("Selecting initial market...")
-        best_market = self.scanner.get_best_market()
+        logger.info("Selecting initial BTC 15-minute market...")
+        best_market = self.scanner.get_best_btc_market()
         if not best_market:
-            logger.error("No suitable markets found. Exiting.")
+            logger.error("No suitable BTC 15-minute markets found. Exiting.")
             return
         
         self.switch_market(best_market)
