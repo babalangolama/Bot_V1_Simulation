@@ -1399,10 +1399,12 @@ class TradingBot:
                             logger.info(
                                 f"[Inventory] YES: {self.inventory['YES']:.2f} | NO: {self.inventory['NO']:.2f} | Imbalance: {imbalance:.2f}"
                             )
+                            # Pulse log with profit target status
+                            pulse_status = "PROFITABLE" if price_sum <= 0.99 else "THIN/UNSAFE"
                             logger.info(
-                                f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
-                                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
-                                f"Sum (Ask): {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
+                                f"[PULSE] Sum: {price_sum:.2f} | Target: 0.99 | Status: {pulse_status} | "
+                                f"YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
+                                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f}"
                             )
                             
                             # Low liquidity warning if spread is too wide
