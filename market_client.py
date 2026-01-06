@@ -412,6 +412,57 @@ class MarketClient:
             logger.error(f"Error fetching balances: {e}")
             return {}
     
+    def get_token_balance(self, token_id: str) -> float:
+        """
+        Get real token balance for a specific token ID from Polymarket API (Ground Truth)
+        
+        Args:
+            token_id: The token identifier (YES or NO token ID)
+            
+        Returns:
+            Token balance as float (number of shares), or 0.0 if error or not found
+        """
+        try:
+            # Try get_balances() which should return a dict of token_id -> balance
+            balances = self.client.get_balances()
+            
+            if balances:
+                # Check if balances is a dict with token_id as key
+                if isinstance(balances, dict):
+                    # Direct lookup by token_id
+                    if token_id in balances:
+                        balance = balances[token_id]
+                        return float(balance) if balance else 0.0
+                    
+                    # Try case-insensitive lookup
+                    token_id_lower = token_id.lower()
+                    for key, value in balances.items():
+                        if str(key).lower() == token_id_lower:
+                            return float(value) if value else 0.0
+                    
+                    # Try looking for token_id in nested structure
+                    for key, value in balances.items():
+                        if isinstance(value, dict) and token_id in value:
+                            return float(value[token_id]) if value[token_id] else 0.0
+            
+            # If get_balances() doesn't work, try alternative methods
+            # Some SDKs use get_balance(token_id) or similar
+            try:
+                # Try calling get_balance with token_id if method exists
+                if hasattr(self.client, 'get_balance'):
+                    balance = self.client.get_balance(token_id)
+                    if balance is not None:
+                        return float(balance)
+            except Exception:
+                pass
+            
+            logger.debug(f"Token balance not found for {token_id} in balances response")
+            return 0.0
+            
+        except Exception as e:
+            logger.error(f"Error fetching token balance for {token_id}: {e}", exc_info=True)
+            return 0.0
+    
     def get_collateral_balance(self) -> float:
         """
         Get collateral balance (USDC) from Polymarket

@@ -434,9 +434,11 @@ class TradingBot:
                 order_id = "Unknown"
                 logger.warning(f"Could not extract order ID from response: {result}")
             
-            # Update inventory and entry cost
-            self.inventory[side] += size
-            self.entry_costs[side] = final_price
+            # CRITICAL: DO NOT manually update inventory (removed: self.inventory[side] += size)
+            # Inventory will be synced from real API data in next cycle via sync_real_inventory()
+            # Only update entry cost if we don't have one yet (for rebalancing calculations)
+            if self.entry_costs[side] <= 0:
+                self.entry_costs[side] = final_price
             
             # Track active order
             self.active_orders[side] = {
@@ -446,6 +448,7 @@ class TradingBot:
             }
             
             logger.info(f"✓ Order placed: {side} {size:.2f} shares at {final_price:.2f} | Order ID: {order_id}")
+            logger.debug(f"[SYNC] Inventory will be synced from API in next cycle (not manually updated)")
             return True
         else:
             logger.error(f"✗ Order failed: {side}")
@@ -569,9 +572,19 @@ class TradingBot:
         Returns:
             True if order placed, False otherwise
         """
+        # CRITICAL: Use real inventory (already synced from API in execute_trading_cycle)
         yes_shares = self.inventory["YES"]
         no_shares = self.inventory["NO"]
-        imbalance = self.get_inventory_imbalance()
+        
+        # Calculate real imbalance with 2-decimal precision
+        real_imbalance = round(abs(yes_shares - no_shares), 2)
+        
+        # Check if rebalancing is needed (2-decimal check)
+        if real_imbalance <= MAX_IMBALANCE_SHARES:
+            logger.debug(f"[INVENTORY] Balanced (imbalance: {real_imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
+            return False
+        
+        imbalance = real_imbalance
         
         # Calculate weighted average entry cost for held shares
         yes_entry_cost = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 and yes_shares > 0 else 0.0
@@ -685,16 +698,17 @@ class TradingBot:
             )
             
             if result:
+                # Note: Inventory will be synced from API in next cycle (not manually updated)
                 total_cost = round(no_entry_cost + limit_price_YES, 2)
                 logger.info(
-                    f"[INVENTORY] Rebalancing: {yes_shares + order_size_shares:.2f} YES @ {limit_price_YES:.2f} vs "
-                    f"{no_shares:.2f} NO @ {no_entry_cost:.2f} | "
+                    f"[INVENTORY] Rebalancing order placed: Buying {order_size_shares:.2f} YES @ {limit_price_YES:.2f} | "
+                    f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.2f} | "
                     f"Total Cost: {total_cost:.2f}"
                 )
                 return True
             return False
         else:
-            # Inventory is balanced (within tolerance)
+            # Inventory is balanced (within tolerance) - already logged above
             return False
     
     def get_active_orders_by_side(self) -> Dict[str, List[Dict]]:
@@ -787,6 +801,93 @@ class TradingBot:
         orders_by_side = self.get_active_orders_by_side()
         return len(orders_by_side[side]) > 0
     
+    def sync_real_inventory(self) -> bool:
+        """
+        Sync inventory with real-time API data (Ground Truth)
+        
+        Fetches actual token balances from Polymarket API and overwrites self.inventory.
+        Also accounts for pending limit orders (shares "on the way").
+        
+        Returns:
+            True if sync successful, False otherwise
+        """
+        try:
+            if not self.yes_token_id or not self.no_token_id:
+                logger.warning("[SYNC] Cannot sync inventory: Token IDs not set")
+                return False
+            
+            # Fetch real balances from API (Ground Truth)
+            real_yes_balance = self.market_client.get_token_balance(self.yes_token_id)
+            real_no_balance = self.market_client.get_token_balance(self.no_token_id)
+            
+            # Get pending orders to account for "on-the-way" shares
+            orders_by_side = self.get_active_orders_by_side()
+            
+            # Calculate pending shares from open orders
+            pending_yes = 0.0
+            for order in orders_by_side["YES"]:
+                # Extract order size (may be in different fields)
+                order_size = (
+                    float(order.get("size", 0)) or
+                    float(order.get("quantity", 0)) or
+                    float(order.get("amount", 0)) or
+                    0.0
+                )
+                pending_yes += order_size
+            
+            pending_no = 0.0
+            for order in orders_by_side["NO"]:
+                order_size = (
+                    float(order.get("size", 0)) or
+                    float(order.get("quantity", 0)) or
+                    float(order.get("amount", 0)) or
+                    0.0
+                )
+                pending_no += order_size
+            
+            # Real inventory = Balance in wallet + Pending limit order size
+            real_yes_inventory = real_yes_balance + pending_yes
+            real_no_inventory = real_no_balance + pending_no
+            
+            # CRITICAL: Overwrite inventory with real data (DO NOT use +=)
+            old_yes = self.inventory["YES"]
+            old_no = self.inventory["NO"]
+            
+            self.inventory["YES"] = real_yes_inventory
+            self.inventory["NO"] = real_no_inventory
+            
+            # Calculate real imbalance
+            real_imbalance = abs(real_yes_inventory - real_no_inventory)
+            
+            # Log sync status
+            if abs(old_yes - real_yes_inventory) > 0.01 or abs(old_no - real_no_inventory) > 0.01:
+                logger.info(
+                    f"[SYNC] Real Wallet Status -> YES: {real_yes_balance:.2f} (+{pending_yes:.2f} pending) = {real_yes_inventory:.2f} | "
+                    f"NO: {real_no_balance:.2f} (+{pending_no:.2f} pending) = {real_no_inventory:.2f} | "
+                    f"Imbalance: {real_imbalance:.2f}"
+                )
+                if abs(old_yes - real_yes_inventory) > 0.01:
+                    logger.warning(
+                        f"[SYNC] YES inventory mismatch: Was {old_yes:.2f}, Now {real_yes_inventory:.2f} "
+                        f"(Diff: {real_yes_inventory - old_yes:.2f})"
+                    )
+                if abs(old_no - real_no_inventory) > 0.01:
+                    logger.warning(
+                        f"[SYNC] NO inventory mismatch: Was {old_no:.2f}, Now {real_no_inventory:.2f} "
+                        f"(Diff: {real_no_inventory - old_no:.2f})"
+                    )
+            else:
+                logger.debug(
+                    f"[SYNC] Real Wallet Status -> YES: {real_yes_inventory:.2f} | NO: {real_no_inventory:.2f} | "
+                    f"Imbalance: {real_imbalance:.2f}"
+                )
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error syncing real inventory: {e}", exc_info=True)
+            return False
+    
     def sync_order_tracking(self):
         """
         Sync our order tracking with actual orders from API
@@ -823,6 +924,11 @@ class TradingBot:
         limit_price_NO = 0.0
         
         try:
+            # CRITICAL: Sync real inventory from API FIRST (Ground Truth)
+            # This overwrites self.inventory with actual wallet balances + pending orders
+            if not self.sync_real_inventory():
+                logger.warning("[SYNC] Failed to sync real inventory - using cached values")
+            
             # Sync order tracking with actual orders
             self.sync_order_tracking()
             
