@@ -604,10 +604,6 @@ class TradingBot:
                 )
                 return True
             return False
-        else:
-            # Inventory is balanced (within tolerance)
-            return False
-        
         elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
             # We have too many NO - need to buy YES to balance
             entry_cost_NO = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else limit_price_NO
