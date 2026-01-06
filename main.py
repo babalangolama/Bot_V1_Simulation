@@ -704,19 +704,35 @@ class TradingBot:
                 return  # Skip this cycle
             
             # Calculate metrics for logging
-            price_sum = limit_price_YES + limit_price_NO
+            # Golden Rule Sum: Best_Ask_YES + Best_Ask_NO (actual cost to buy)
+            price_sum = best_ask_YES + best_ask_NO
             yes_shares = self.inventory["YES"]
             no_shares = self.inventory["NO"]
             imbalance = self.get_inventory_imbalance()
             capital_util = self.get_capital_utilization()
             
-            # Enhanced logging every cycle
+            # Calculate spreads for liquidity check
+            yes_spread = best_ask_YES - best_bid_YES
+            no_spread = best_ask_NO - best_bid_NO
+            max_spread = max(yes_spread, no_spread)
+            
+            # Enhanced logging every cycle - show both sides of the book
             logger.info(
                 f"[Inventory] YES: {yes_shares:.2f} | NO: {no_shares:.2f} | Imbalance: {imbalance:.2f}"
             )
             logger.info(
-                f"[Pulse] Sum: {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
+                f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
+                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
+                f"Sum (Ask): {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
             )
+            
+            # Low liquidity warning if spread is too wide
+            if max_spread > 0.10:  # Spread > 10% indicates low liquidity
+                logger.warning(
+                    f"[Low Liquidity] Spread is too wide to trade | "
+                    f"YES Spread: {yes_spread:.4f} | NO Spread: {no_spread:.4f} | "
+                    f"Max Spread: {max_spread:.4f}"
+                )
             
             # FILTER 3: Capital Utilization Limit (85%)
             if capital_util >= MAX_PORTFOLIO_USAGE_PCT * 100:
