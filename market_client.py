@@ -340,6 +340,8 @@ class MarketClient:
             List of market dictionaries or dict with pagination info
         """
         try:
+            import inspect
+            
             # Build query parameters dictionary
             query_params = {}
             
@@ -357,16 +359,40 @@ class MarketClient:
                 query_params["closed"] = False
                 query_params["archived"] = False
             
-            logger.debug(f"Requesting markets with params: {query_params}")
+            # Check if get_markets method accepts these parameters
+            try:
+                sig = inspect.signature(self.client.get_markets)
+                accepts_kwargs = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD 
+                    for param in sig.parameters.values()
+                )
+                
+                # Check if any of our params are in the signature
+                param_names = set(sig.parameters.keys())
+                our_params = set(query_params.keys())
+                supported_params = our_params.intersection(param_names)
+                
+                if not accepts_kwargs and not supported_params:
+                    # Method doesn't accept our parameters - use raw HTTP
+                    logger.warning(
+                        f"get_markets() signature doesn't support our params. "
+                        f"Signature: {sig}. Using raw HTTP request."
+                    )
+                    return self._get_markets_raw_http(query_params)
+                
+                logger.info(f"Requesting markets with params: {query_params}")
+                
+            except Exception as e:
+                logger.debug(f"Could not inspect method signature: {e}, trying direct call")
             
             # Try using the library's get_markets method first
             try:
                 result = self.client.get_markets(**query_params)
-                logger.debug(f"Library get_markets() succeeded with params: {query_params}")
+                logger.info(f"✓ Library get_markets() succeeded with params: {query_params}")
                 return result
             except (TypeError, ValueError, AttributeError) as e:
                 logger.warning(
-                    f"Library get_markets() doesn't accept parameters: {e}. "
+                    f"Library get_markets() raised error with params: {e}. "
                     f"Falling back to raw HTTP request."
                 )
                 
