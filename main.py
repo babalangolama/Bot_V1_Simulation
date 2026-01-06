@@ -46,10 +46,11 @@ class TradingBot:
             "NO": 0.0
         }
         
-        # Average entry costs
+        # Weighted average entry costs (tracked for Golden Rule calculations)
+        # These are updated using weighted average formula when new shares are acquired
         self.entry_costs = {
-            "YES": 0.0,
-            "NO": 0.0
+            "YES": 0.0,  # Weighted average entry cost for YES shares
+            "NO": 0.0   # Weighted average entry cost for NO shares
         }
         
         # Capital tracking
@@ -267,6 +268,118 @@ class TradingBot:
         
         return order_size_shares
     
+    def check_weighted_average_golden_rule(
+        self,
+        side: str,
+        new_price: float,
+        new_size: float
+    ) -> Tuple[bool, float]:
+        """
+        Check if a trade satisfies the Weighted Average Golden Rule
+        
+        Formula for YES purchase:
+        Projected_Avg_Cost_YES = ((Held_YES * Avg_Entry_YES) + (New_YES * New_Price_YES)) / (Held_YES + New_YES)
+        Total_Package_Cost = Projected_Avg_Cost_YES + Current_Avg_Entry_NO
+        
+        Constraint: Total_Package_Cost must be <= 0.99
+        
+        Args:
+            side: "YES" or "NO" (the side being purchased)
+            new_price: Price of the new order
+            new_size: Size of the new order in shares
+            
+        Returns:
+            Tuple of (is_valid: bool, projected_total_cost: float)
+        """
+        # Get current inventory and entry costs (ground truth from blockchain)
+        yes_shares = self.inventory["YES"]
+        no_shares = self.inventory["NO"]
+        yes_avg_cost = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 else 0.0
+        no_avg_cost = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else 0.0
+        
+        if side.upper() == "YES":
+            # Calculate projected weighted average for YES after purchase
+            if yes_shares > 0:
+                # Weighted average: (old_total_value + new_total_value) / (old_shares + new_shares)
+                old_total_value = yes_shares * yes_avg_cost
+                new_total_value = new_size * new_price
+                projected_avg_yes = (old_total_value + new_total_value) / (yes_shares + new_size)
+            else:
+                # No existing YES shares, so new average is just the new price
+                projected_avg_yes = new_price
+            
+            # Total package cost = Projected_Avg_YES + Current_Avg_NO
+            if no_shares > 0:
+                total_package_cost = projected_avg_yes + no_avg_cost
+            else:
+                # No NO shares yet, can't calculate total cost (will be calculated when NO is bought)
+                # For initial entry, we check if YES + NO prices sum to <= 0.99
+                # This is handled separately in place_balanced_entry
+                total_package_cost = projected_avg_yes  # Will be checked when NO is added
+            
+            # Round to 2 decimals for comparison
+            total_package_cost = round(total_package_cost, 2)
+            
+            # Check constraint: Total_Package_Cost <= 0.99
+            is_valid = total_package_cost <= 0.99
+            
+        else:  # NO side
+            # Calculate projected weighted average for NO after purchase
+            if no_shares > 0:
+                old_total_value = no_shares * no_avg_cost
+                new_total_value = new_size * new_price
+                projected_avg_no = (old_total_value + new_total_value) / (no_shares + new_size)
+            else:
+                projected_avg_no = new_price
+            
+            # Total package cost = Current_Avg_YES + Projected_Avg_NO
+            if yes_shares > 0:
+                total_package_cost = yes_avg_cost + projected_avg_no
+            else:
+                # No YES shares yet, can't calculate total cost
+                total_package_cost = projected_avg_no
+            
+            # Round to 2 decimals for comparison
+            total_package_cost = round(total_package_cost, 2)
+            
+            # Check constraint: Total_Package_Cost <= 0.99
+            is_valid = total_package_cost <= 0.99
+        
+        return (is_valid, total_package_cost)
+    
+    def update_weighted_average_entry_cost(self, side: str, new_price: float, new_size: float):
+        """
+        Update weighted average entry cost after a successful purchase
+        
+        Formula: New_Avg = ((Old_Shares * Old_Avg) + (New_Shares * New_Price)) / (Old_Shares + New_Shares)
+        
+        Args:
+            side: "YES" or "NO"
+            new_price: Price of the new purchase
+            new_size: Size of the new purchase in shares
+        """
+        side_upper = side.upper()
+        current_shares = self.inventory[side_upper]
+        current_avg = self.entry_costs[side_upper] if self.entry_costs[side_upper] > 0 else 0.0
+        
+        if current_shares > 0 and current_avg > 0:
+            # Weighted average calculation
+            old_total_value = current_shares * current_avg
+            new_total_value = new_size * new_price
+            new_avg = (old_total_value + new_total_value) / (current_shares + new_size)
+        else:
+            # First purchase of this side
+            new_avg = new_price
+        
+        # Round to 4 decimals for precision
+        self.entry_costs[side_upper] = round(new_avg, 4)
+        
+        logger.debug(
+            f"[WEIGHTED_AVG] Updated {side_upper} entry cost: "
+            f"{current_avg:.4f} -> {new_avg:.4f} "
+            f"(Added {new_size:.2f} @ {new_price:.2f})"
+        )
+    
     def calculate_rebalancing_size(self, needed_shares: float, price: float) -> float:
         """
         Calculate rebalancing order size ensuring it meets platform minimums
@@ -385,6 +498,7 @@ class TradingBot:
         """
         Place a single order for a specific side (internal helper)
         Respects order locking - only places if no active order exists
+        Checks Weighted Average Golden Rule before placing
         
         Args:
             token_id: Token ID for the order
@@ -403,7 +517,19 @@ class TradingBot:
         # CRITICAL: Ensure price is exactly 2 decimals
         final_price = round(float(price), 2)
         
-        logger.info(f"Placing {side} order: {size:.2f} shares at {final_price:.2f}")
+        # CRITICAL: Check Weighted Average Golden Rule before placing order
+        is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
+        if not is_valid:
+            logger.warning(
+                f"[SAFEGUARD] Trade blocked: Weighted average would exceed 0.99 "
+                f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
+            )
+            return False
+        
+        logger.info(
+            f"Placing {side} order: {size:.2f} shares at {final_price:.2f} "
+            f"(Projected total cost: {projected_total_cost:.2f} <= 0.99 ✓)"
+        )
         
         result = self.market_client.place_limit_order(
             token_id,
@@ -414,37 +540,55 @@ class TradingBot:
         
         if result:
             # CRITICAL: Extract order ID from response (py-clob-client format)
-            # Try multiple possible keys and formats
+            # The response from create_and_post_order may be a dict or a string
             order_id = None
+            
+            # Try to extract from dict
             if isinstance(result, dict):
+                # Try all possible keys (py-clob-client may use different formats)
                 order_id = (
                     result.get("orderID") or 
                     result.get("order_id") or 
                     result.get("id") or 
                     result.get("hash") or
-                    result.get("orderHash")
+                    result.get("orderHash") or
+                    result.get("order_hash") or
+                    # Sometimes the response is nested
+                    (result.get("data", {}).get("orderID") if isinstance(result.get("data"), dict) else None) or
+                    (result.get("result", {}).get("orderID") if isinstance(result.get("result"), dict) else None)
                 )
             elif isinstance(result, str):
+                # Response is directly a string (order ID)
                 order_id = result
             else:
-                # If response is not dict/str, try to convert or use string representation
+                # Try to convert to string
                 order_id = str(result) if result else None
             
             if not order_id:
-                order_id = "Unknown"
-                logger.warning(f"Could not extract order ID from response: {result}")
+                # Last resort: log the full response for debugging
+                logger.warning(f"Could not extract order ID from response. Response type: {type(result)}, Value: {result}")
+                # Try to get any string-like value from the response
+                if isinstance(result, dict):
+                    # Get first non-empty string value
+                    for key, value in result.items():
+                        if isinstance(value, str) and value:
+                            order_id = value
+                            break
+                if not order_id:
+                    order_id = "Unknown"
             
             # CRITICAL: DO NOT manually update inventory (removed: self.inventory[side] += size)
             # Inventory will be synced from real API data in next cycle via sync_real_inventory()
-            # Only update entry cost if we don't have one yet (for rebalancing calculations)
-            if self.entry_costs[side] <= 0:
-                self.entry_costs[side] = final_price
+            # Entry cost will be updated when order fills (via update_weighted_average_entry_cost)
+            # Note: We can't update weighted average here because we don't know if the order will fill
             
             # Track active order
             self.active_orders[side] = {
                 "order_id": order_id,
                 "timestamp": time.time(),
-                "token_id": token_id
+                "token_id": token_id,
+                "price": final_price,
+                "size": size
             }
             
             logger.info(f"✓ Order placed: {side} {size:.2f} shares at {final_price:.2f} | Order ID: {order_id}")
@@ -467,6 +611,9 @@ class TradingBot:
         Step 2: Monitor the order. As soon as it starts filling, place Limit Buy for Lower Priced Token
         Step 3: Always maintain "Shares Balance"
         
+        For initial entry (0-0 inventory), we check if YES + NO prices sum to <= 0.99
+        (Weighted average check is done in _place_single_order)
+        
         Args:
             target_bid_YES: Target bid price for YES token (2-decimal precision)
             target_bid_NO: Target bid price for NO token (2-decimal precision)
@@ -475,6 +622,15 @@ class TradingBot:
         Returns:
             True if at least one order placed, False otherwise
         """
+        # For initial entry, check if sum of prices is <= 0.99
+        price_sum = round(target_bid_YES + target_bid_NO, 2)
+        if price_sum > 0.99:
+            logger.warning(
+                f"[SAFEGUARD] Initial entry blocked: Price sum {price_sum:.2f} > 0.99 "
+                f"(YES: {target_bid_YES:.2f} + NO: {target_bid_NO:.2f})"
+            )
+            return False
+        
         # Step 1: Place Limit Buy for Higher Priced Token first
         if expensive_side == "YES":
             first_side = "YES"
@@ -613,13 +769,7 @@ class TradingBot:
                     )
                     return False
             
-            # Calculate order size to bring closer to balance
-            target_shares = yes_shares  # Aim to match YES shares
-            needed_shares = target_shares - no_shares
-            
-            # CRITICAL: Use calculate_rebalancing_size to ensure platform minimums
-            # This may overshoot needed_shares, but that's acceptable (ping-pong effect handled in next cycle)
-            order_size_shares = self.calculate_rebalancing_size(needed_shares, limit_price_NO)
+            # Order size already calculated above for weighted average check
             
             # Check for active orders (order locking)
             if self.has_active_order_for_side("NO"):
@@ -651,7 +801,7 @@ class TradingBot:
             
         elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
             # We have too many NO - need to buy YES to balance
-            # Calculate max price for YES using actual entry cost of NO (with 2-decimal precision)
+            # Calculate max price for YES using weighted average entry cost of NO (with 2-decimal precision)
             if no_entry_cost > 0:
                 max_price_YES = round(0.99 - no_entry_cost, 2)
             else:
@@ -661,23 +811,19 @@ class TradingBot:
             # Use the lower of limit price or max price (safety), rounded to 2 decimals
             limit_price_YES = round(min(limit_price_YES, max_price_YES), 2)
             
-            # Safety check: Never buy if sum exceeds 1.00 (with 2-decimal precision)
-            if no_entry_cost > 0:
-                total_cost = round(no_entry_cost + limit_price_YES, 2)
-                if total_cost >= 1.00:
-                    logger.warning(
-                        f"[INVENTORY] Rebalancing blocked: NO cost {no_entry_cost:.2f} + "
-                        f"YES price {limit_price_YES:.2f} = {total_cost:.2f} >= 1.00"
-                    )
-                    return False
-            
-            # Calculate order size to bring closer to balance
+            # Calculate order size first (needed for weighted average check)
             target_shares = no_shares  # Aim to match NO shares
             needed_shares = target_shares - yes_shares
-            
-            # CRITICAL: Use calculate_rebalancing_size to ensure platform minimums
-            # This may overshoot needed_shares, but that's acceptable (ping-pong effect handled in next cycle)
             order_size_shares = self.calculate_rebalancing_size(needed_shares, limit_price_YES)
+            
+            # CRITICAL: Check Weighted Average Golden Rule before placing order
+            is_valid, projected_total_cost = self.check_weighted_average_golden_rule("YES", limit_price_YES, order_size_shares)
+            if not is_valid:
+                logger.warning(
+                    f"[SAFEGUARD] Rebalancing blocked: Weighted average would exceed 0.99 "
+                    f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
+                )
+                return False
             
             # Check for active orders (order locking)
             if self.has_active_order_for_side("YES"):
