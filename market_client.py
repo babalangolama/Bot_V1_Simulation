@@ -79,7 +79,7 @@ class MarketClient:
             logger.error(f"Failed to initialize MarketClient: {e}")
             raise
     
-    def get_orderbook(self, market_id: str) -> Optional[Dict]:
+    def get_orderbook(self, market_id: str):
         """
         Fetch the orderbook for a given market
         
@@ -87,10 +87,11 @@ class MarketClient:
             market_id: The market identifier
             
         Returns:
-            Orderbook dictionary with bids and asks, or None if error
+            OrderBookSummary object with bids and asks attributes, or None if error
         """
         try:
             # Polymarket CLOB SDK uses get_order_book (with underscore), not get_orderbook
+            # Returns OrderBookSummary object (not a dictionary)
             orderbook = self.client.get_order_book(market_id)
             return orderbook
         except Exception as e:
