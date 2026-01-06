@@ -233,26 +233,77 @@ class TradingBot:
     def calculate_order_size(self, price: float) -> float:
         """
         Calculate order size ensuring it meets minimums:
-        - Between $1 and $6 USD
+        - Between $1.05 and $6 USD (with buffer for price fluctuations)
         - At least 5 shares (Polymarket minimum)
         
         Returns:
             Order size in shares
         """
         import random
+        import math
+        
+        # Minimum USD value with buffer (to account for price fluctuations)
+        MIN_USD_VALUE = 1.05
         
         # Random order size in USD
         order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
         order_size_shares = order_size_usd / price
         
-        # Ensure minimum 5 shares
-        if order_size_shares < MIN_SHARES:
-            order_size_shares = MIN_SHARES
-            # Recalculate USD value
-            order_size_usd = order_size_shares * price
-            logger.debug(f"Adjusted order size to meet minimum: {order_size_shares:.2f} shares (${order_size_usd:.2f})")
+        # CRITICAL: Ensure minimum 5 shares AND minimum $1.05 USD value
+        min_shares_for_usd = math.ceil(MIN_USD_VALUE / price)
+        order_size_shares = max(order_size_shares, MIN_SHARES, min_shares_for_usd)
+        
+        # Recalculate USD value to verify
+        final_usd_value = order_size_shares * price
+        if final_usd_value < MIN_USD_VALUE:
+            # If still below minimum, increase shares
+            order_size_shares = math.ceil(MIN_USD_VALUE / price)
+            final_usd_value = order_size_shares * price
+        
+        logger.debug(
+            f"Order size: {order_size_shares:.2f} shares @ {price:.2f} = ${final_usd_value:.2f} "
+            f"(min: {MIN_SHARES} shares, ${MIN_USD_VALUE:.2f} USD)"
+        )
         
         return order_size_shares
+    
+    def calculate_rebalancing_size(self, needed_shares: float, price: float) -> float:
+        """
+        Calculate rebalancing order size ensuring it meets platform minimums
+        
+        Rule: Every order MUST be at least 5.0 shares AND at least $1.05 in value
+        
+        Args:
+            needed_shares: The exact shares needed to balance (might be small, e.g., 0.67)
+            price: The limit price for the order
+            
+        Returns:
+            Final order size in shares (may overshoot needed_shares to meet minimums)
+        """
+        import math
+        
+        # Minimum USD value with buffer
+        MIN_USD_VALUE = 1.05
+        
+        # Calculate minimum shares required for USD value
+        min_shares_for_usd = math.ceil(MIN_USD_VALUE / price)
+        
+        # Final size: max of needed_shares, 5.0 shares, and USD minimum
+        final_size = max(needed_shares, MIN_SHARES, min_shares_for_usd)
+        
+        # Verify final USD value
+        final_usd_value = final_size * price
+        if final_usd_value < MIN_USD_VALUE:
+            final_size = math.ceil(MIN_USD_VALUE / price)
+            final_usd_value = final_size * price
+        
+        if final_size > needed_shares:
+            logger.info(
+                f"[REBALANCE] Overshooting: Need {needed_shares:.2f} shares, but buying {final_size:.2f} "
+                f"to meet minimums (${final_usd_value:.2f} >= ${MIN_USD_VALUE:.2f}, {final_size:.2f} >= {MIN_SHARES})"
+            )
+        
+        return final_size
     
     
     def calculate_target_bid_prices(
@@ -362,7 +413,26 @@ class TradingBot:
         )
         
         if result:
-            order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
+            # CRITICAL: Extract order ID from response (py-clob-client format)
+            # Try multiple possible keys and formats
+            order_id = None
+            if isinstance(result, dict):
+                order_id = (
+                    result.get("orderID") or 
+                    result.get("order_id") or 
+                    result.get("id") or 
+                    result.get("hash") or
+                    result.get("orderHash")
+                )
+            elif isinstance(result, str):
+                order_id = result
+            else:
+                # If response is not dict/str, try to convert or use string representation
+                order_id = str(result) if result else None
+            
+            if not order_id:
+                order_id = "Unknown"
+                logger.warning(f"Could not extract order ID from response: {result}")
             
             # Update inventory and entry cost
             self.inventory[side] += size
@@ -533,7 +603,10 @@ class TradingBot:
             # Calculate order size to bring closer to balance
             target_shares = yes_shares  # Aim to match YES shares
             needed_shares = target_shares - no_shares
-            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_NO))
+            
+            # CRITICAL: Use calculate_rebalancing_size to ensure platform minimums
+            # This may overshoot needed_shares, but that's acceptable (ping-pong effect handled in next cycle)
+            order_size_shares = self.calculate_rebalancing_size(needed_shares, limit_price_NO)
             
             # Check for active orders (order locking)
             if self.has_active_order_for_side("NO"):
@@ -588,7 +661,10 @@ class TradingBot:
             # Calculate order size to bring closer to balance
             target_shares = no_shares  # Aim to match NO shares
             needed_shares = target_shares - yes_shares
-            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_YES))
+            
+            # CRITICAL: Use calculate_rebalancing_size to ensure platform minimums
+            # This may overshoot needed_shares, but that's acceptable (ping-pong effect handled in next cycle)
+            order_size_shares = self.calculate_rebalancing_size(needed_shares, limit_price_YES)
             
             # Check for active orders (order locking)
             if self.has_active_order_for_side("YES"):
@@ -934,6 +1010,7 @@ class TradingBot:
                 else:
                     # Inventory is balanced (imbalance <= MAX_IMBALANCE_SHARES)
                     # "Break-to-Build" Logic: Check Golden Rule to start new cycle
+                    # Note: If we overshot rebalancing (ping-pong effect), the next cycle will handle it
                     if golden_rule_satisfied:
                         # Green Light: Golden Rule satisfied - break balance to accumulate new set
                         if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
