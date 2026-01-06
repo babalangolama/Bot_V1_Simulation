@@ -827,19 +827,19 @@ class TradingBot:
             if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
                 return  # Skip this cycle
             
+            # Calculate metrics for logging (needed for Golden Rule check)
+            yes_shares = self.inventory["YES"]
+            no_shares = self.inventory["NO"]
+            imbalance = self.get_inventory_imbalance()
+            capital_util = self.get_capital_utilization()
+            
             # FILTER 2: Golden Rule Hard Stop (Sum <= 0.99 with 2-decimal precision)
-            # Calculate price_sum for Golden Rule check (used later in execution logic)
+            # Calculate price_sum for Golden Rule check (used in execution logic)
             price_sum = round(limit_price_YES + limit_price_NO, 2)
             
-            # Note: We don't return early here anymore - we check Golden Rule in execution logic
-            # to allow "Break-to-Build" when inventory is balanced but Golden Rule is satisfied
+            # Note: We check Golden Rule in execution logic to allow "Break-to-Build"
+            # Only return early if we're trying to place a NEW trade (not rebalancing)
             if price_sum > 0.99:
-                # Only return early if we're trying to place a NEW trade (not rebalancing)
-                # This allows rebalancing to proceed even if current market prices don't satisfy Golden Rule
-                yes_shares = self.inventory["YES"]
-                no_shares = self.inventory["NO"]
-                imbalance = self.get_inventory_imbalance()
-                
                 # If inventory is empty or balanced, and Golden Rule not satisfied, skip
                 if (yes_shares < 0.01 and no_shares < 0.01) or imbalance <= MAX_IMBALANCE_SHARES:
                     logger.info(
@@ -852,12 +852,6 @@ class TradingBot:
                     f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}, "
                     f"but allowing rebalancing due to imbalance ({imbalance:.2f})"
                 )
-            
-            # Calculate metrics for logging
-            yes_shares = self.inventory["YES"]
-            no_shares = self.inventory["NO"]
-            imbalance = self.get_inventory_imbalance()
-            capital_util = self.get_capital_utilization()
             
             # Calculate spreads for liquidity check
             yes_spread = best_ask_YES - best_bid_YES
