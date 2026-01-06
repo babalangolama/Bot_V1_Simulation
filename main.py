@@ -1010,7 +1010,12 @@ class TradingBot:
                 else:
                     # Inventory is balanced (imbalance <= MAX_IMBALANCE_SHARES)
                     # "Break-to-Build" Logic: Check Golden Rule to start new cycle
-                    # Note: If we overshot rebalancing (ping-pong effect), the next cycle will handle it
+                    # 
+                    # PING-PONG EFFECT HANDLING:
+                    # If rebalancing overshoots (e.g., need 0.67 shares but buy 5.0 to meet minimums),
+                    # the inventory will become imbalanced on the OTHER side. The next cycle will
+                    # detect this imbalance and rebalance in the opposite direction, effectively
+                    # "accumulating" sets in blocks of 5 shares. This is acceptable and expected behavior.
                     if golden_rule_satisfied:
                         # Green Light: Golden Rule satisfied - break balance to accumulate new set
                         if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
