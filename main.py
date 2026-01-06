@@ -828,12 +828,30 @@ class TradingBot:
                 return  # Skip this cycle
             
             # FILTER 2: Golden Rule Hard Stop (Sum <= 0.99 with 2-decimal precision)
+            # Calculate price_sum for Golden Rule check (used later in execution logic)
             price_sum = round(limit_price_YES + limit_price_NO, 2)
+            
+            # Note: We don't return early here anymore - we check Golden Rule in execution logic
+            # to allow "Break-to-Build" when inventory is balanced but Golden Rule is satisfied
             if price_sum > 0.99:
+                # Only return early if we're trying to place a NEW trade (not rebalancing)
+                # This allows rebalancing to proceed even if current market prices don't satisfy Golden Rule
+                yes_shares = self.inventory["YES"]
+                no_shares = self.inventory["NO"]
+                imbalance = self.get_inventory_imbalance()
+                
+                # If inventory is empty or balanced, and Golden Rule not satisfied, skip
+                if (yes_shares < 0.01 and no_shares < 0.01) or imbalance <= MAX_IMBALANCE_SHARES:
+                    logger.info(
+                        f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}. "
+                        f"Waiting for Golden Rule opportunity..."
+                    )
+                    return
+                # If there's an imbalance, allow rebalancing to proceed (safety first)
                 logger.warning(
-                    f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}"
+                    f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}, "
+                    f"but allowing rebalancing due to imbalance ({imbalance:.2f})"
                 )
-                return
             
             # Calculate metrics for logging
             yes_shares = self.inventory["YES"]
@@ -889,15 +907,25 @@ class TradingBot:
             
             # Step C & D: Balanced Entry or Rebalancing (Maker Strategy with Priority Legging)
             # CRITICAL: limit_price_YES and limit_price_NO are now defined in function scope
+            
+            # Check Golden Rule first (even if inventory is balanced)
+            golden_rule_satisfied = price_sum <= 0.99
+            
             if yes_shares < 0.01 and no_shares < 0.01:
                 # Step C: Balanced Entry (inventory is 0-0)
                 # Prioritize higher-priced side, but respect order locks
                 if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
-                    self.place_balanced_entry(limit_price_YES, limit_price_NO, expensive_side)
+                    if golden_rule_satisfied:
+                        self.place_balanced_entry(limit_price_YES, limit_price_NO, expensive_side)
+                    else:
+                        logger.info(
+                            f"[MAKER] Inventory empty. Waiting for Golden Rule opportunity "
+                            f"(Current Sum: {price_sum:.2f} >= 1.00)..."
+                        )
                 else:
                     logger.info("[MAKER] Active Order: Waiting for existing orders to fill or expire...")
             else:
-                # Step D: Rebalancing (inventory exists)
+                # Step D: Rebalancing or New Cycle (inventory exists)
                 if imbalance > MAX_IMBALANCE_SHARES:
                     # Prioritize the side that brings balance, but respect order locks
                     # Use actual entry costs for rebalancing calculation
@@ -910,7 +938,28 @@ class TradingBot:
                         best_ask_NO
                     )
                 else:
-                    logger.debug(f"[INVENTORY] Balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
+                    # Inventory is balanced (imbalance <= MAX_IMBALANCE_SHARES)
+                    # "Break-to-Build" Logic: Check Golden Rule to start new cycle
+                    if golden_rule_satisfied:
+                        # Green Light: Golden Rule satisfied - break balance to accumulate new set
+                        if not self.has_active_order_for_side("YES") and not self.has_active_order_for_side("NO"):
+                            logger.info(
+                                f"[LOOP] Golden Rule Satisfied ({price_sum:.2f}). "
+                                f"Breaking balance to accumulate new set. Prioritizing {expensive_side}..."
+                            )
+                            # Trigger new trade by placing balanced entry (breaks balance intentionally)
+                            self.place_balanced_entry(limit_price_YES, limit_price_NO, expensive_side)
+                        else:
+                            logger.info(
+                                f"[LOOP] Golden Rule Satisfied ({price_sum:.2f}), but active orders exist. "
+                                f"Waiting for fills..."
+                            )
+                    else:
+                        # Red Light: Market is efficient (Sum >= 1.00) - idle
+                        logger.info(
+                            f"[MAKER] Inventory balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES}). "
+                            f"Waiting for Golden Rule opportunity (Current Sum: {price_sum:.2f} >= 1.00)..."
+                        )
         
         except Exception as e:
             logger.error(f"Error in trading cycle: {e}", exc_info=True)
