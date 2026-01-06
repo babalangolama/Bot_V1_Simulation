@@ -97,16 +97,22 @@ class TradingBot:
         if not self.yes_token_id or not self.no_token_id:
             return None
         
-        yes_bid_ask = self.market_client.get_best_bid_ask(self.yes_token_id)
-        no_bid_ask = self.market_client.get_best_bid_ask(self.no_token_id)
-        
-        if not yes_bid_ask or not no_bid_ask:
+        try:
+            yes_bid_ask = self.market_client.get_best_bid_ask(self.yes_token_id)
+            no_bid_ask = self.market_client.get_best_bid_ask(self.no_token_id)
+            
+            if not yes_bid_ask or not no_bid_ask:
+                return None
+            
+            best_bid_YES = yes_bid_ask[0]  # best_bid_price
+            best_bid_NO = no_bid_ask[0]    # best_bid_price
+            
+            return (best_bid_YES, best_bid_NO)
+        except Exception as e:
+            logger.error(f"Error fetching market prices: {e}")
+            # Wait 2 seconds before retrying (resilience)
+            time.sleep(2)
             return None
-        
-        best_bid_YES = yes_bid_ask[0]  # best_bid_price
-        best_bid_NO = no_bid_ask[0]    # best_bid_price
-        
-        return (best_bid_YES, best_bid_NO)
     
     def get_time_remaining_seconds(self) -> Optional[float]:
         """

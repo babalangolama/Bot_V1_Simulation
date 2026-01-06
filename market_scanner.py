@@ -274,19 +274,20 @@ class MarketScanner:
         # Step 3: Loop through next 32 intervals (8 hours = 32 * 15 minutes)
         # This accounts for ET time alignment (markets scheduled in ET, not UTC)
         # Example: UTC 15:11 might need to find market at 19:00 UTC (4-hour ET offset)
-        valid_markets = []  # Store all valid markets found
+        # OPTIMIZATION: Return immediately when a valid market is found (stop-on-success)
         
         for i in range(32):
             target_ts = base_ts + (i * 900)  # 0, 900, 1800, ... up to 8 hours
             predicted_slug = f"btc-updown-15m-{target_ts}"
             
+            # Only log when actually checking (limit logs)
             logger.debug(f"Checking interval {i+1}/32: {predicted_slug} (timestamp: {target_ts})")
             
             # Step 4: Fetch event by slug
             market = self._fetch_event_by_slug(predicted_slug)
             
             if market:
-                # Step 5: The Filter - Only accept if 2 < time_remaining < 480 minutes
+                # Step 5: The Filter - Only accept if 0 < time_remaining <= 15.0 minutes
                 time_remaining = market.get('time_remaining')
                 
                 if time_remaining is None:
@@ -303,30 +304,17 @@ class MarketScanner:
                     logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins > 15.0) - skipping")
                     continue
                 
-                # Valid market found - store it
-                valid_markets.append((time_remaining, market))
-                logger.info(
-                    f"  ✓ Valid market found: {market['slug']} | "
-                    f"Ends at: {market.get('end_time', 'N/A')} UTC | "
-                    f"Remaining: {time_remaining:.1f} mins"
-                )
-        
-        # Step 6: If multiple markets found, pick the one with SMALLEST time_remaining > 2
-        if valid_markets:
-            # Sort by time_remaining (ascending) - smallest first
-            valid_markets.sort(key=lambda x: x[0])
-            time_remaining, best_market = valid_markets[0]
-            
-            logger.info("=" * 80)
-            logger.info(f"✓✓✓ TARGET LOCKED! ✓✓✓")
-            logger.info(f"  Market ID: {best_market['id']}")
-            logger.info(f"  Slug: {best_market['slug']}")
-            logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
-            logger.info(f"  End Time: {best_market.get('end_time', 'N/A')}")
-            logger.info(f"  Found {len(valid_markets)} valid markets, selected closest one")
-            logger.info("=" * 80)
-            self.last_scan_time = self.get_utc_now()
-            return best_market
+                # Valid market found - RETURN IMMEDIATELY (stop-on-success optimization)
+                logger.info("=" * 80)
+                logger.info(f"✓✓✓ TARGET LOCKED! ✓✓✓")
+                logger.info(f"  Market ID: {market['id']}")
+                logger.info(f"  Slug: {market['slug']}")
+                logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
+                logger.info(f"  End Time: {market.get('end_time', 'N/A')}")
+                logger.info(f"  Found at interval {i+1}/32 - stopping search")
+                logger.info("=" * 80)
+                self.last_scan_time = self.get_utc_now()
+                return market
         
         # Step 7: Fallback to limited search only if all slugs fail
         logger.warning("No valid markets found in 32 intervals - falling back to limited search")

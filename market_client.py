@@ -6,6 +6,7 @@ import logging
 import requests
 from typing import Dict, Optional, List, Tuple
 from py_clob_client.client import ClobClient
+from py_clob_client.clob_types import ApiCredentials
 from py_clob_client.constants import POLYGON
 from web3 import Web3
 from eth_account import Account
@@ -37,22 +38,19 @@ class MarketClient:
             )
             
             # Set API credentials for L2 authentication
-            # py-clob-client expects credentials to be set via set_api_creds method
-            # The method accepts a dictionary with api_key, api_secret, and api_passphrase
+            # py-clob-client expects an ApiCredentials object, not a dictionary
             if POLYMARKET_API_KEY and POLYMARKET_SECRET and POLYMARKET_PASSPHRASE:
-                # Set API credentials directly from environment variables
-                # Ensure we're passing the correct format expected by the library
+                # Create ApiCredentials object from environment variables
                 try:
-                    # Try setting credentials as dictionary first
-                    api_creds_dict = {
-                        "api_key": POLYMARKET_API_KEY,
-                        "api_secret": POLYMARKET_SECRET,
-                        "api_passphrase": POLYMARKET_PASSPHRASE
-                    }
-                    self.client.set_api_creds(api_creds_dict)
+                    creds = ApiCredentials(
+                        api_key=POLYMARKET_API_KEY,
+                        api_secret=POLYMARKET_SECRET,
+                        api_passphrase=POLYMARKET_PASSPHRASE
+                    )
+                    self.client.set_api_creds(creds)
                     logger.info("API credentials set from environment variables")
                 except Exception as e:
-                    logger.warning(f"Could not set API credentials as dict: {e}")
+                    logger.warning(f"Could not set API credentials from env: {e}")
                     # Fallback: Try deriving from private key
                     try:
                         api_creds = self.client.create_or_derive_api_creds()
@@ -100,7 +98,8 @@ class MarketClient:
             Orderbook dictionary with bids and asks, or None if error
         """
         try:
-            orderbook = self.client.get_orderbook(market_id)
+            # Polymarket CLOB SDK uses get_order_book (with underscore), not get_orderbook
+            orderbook = self.client.get_order_book(market_id)
             return orderbook
         except Exception as e:
             logger.error(f"Error fetching orderbook for market {market_id}: {e}")
@@ -117,11 +116,11 @@ class MarketClient:
             Tuple of (best_bid_price, best_bid_size, best_ask_price, best_ask_size)
             or None if error
         """
-        orderbook = self.get_orderbook(market_id)
-        if not orderbook:
-            return None
-        
         try:
+            orderbook = self.get_orderbook(market_id)
+            if not orderbook:
+                return None
+            
             bids = orderbook.get("bids", [])
             asks = orderbook.get("asks", [])
             
@@ -143,7 +142,7 @@ class MarketClient:
                 float(best_ask.get("size", 0))
             )
         except Exception as e:
-            logger.error(f"Error parsing orderbook: {e}")
+            logger.error(f"Error parsing orderbook for {market_id}: {e}")
             return None
     
     def place_limit_order(
