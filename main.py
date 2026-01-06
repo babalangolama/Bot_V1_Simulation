@@ -63,6 +63,10 @@ class TradingBot:
         }
         self.order_timeout_seconds = 10  # Cancel and refresh after 10 seconds
         
+        # Orderbook depth logging control
+        self.last_orderbook_log_time = 0
+        self.orderbook_log_interval = 30  # Log orderbook depth every 30 seconds
+        
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
@@ -666,9 +670,12 @@ class TradingBot:
             
             best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO = prices
             
-            # Log orderbook depth for debugging
-            self.market_client.log_orderbook_depth(self.yes_token_id)
-            self.market_client.log_orderbook_depth(self.no_token_id)
+            # Log orderbook depth for debugging (every 30 seconds to avoid spam)
+            current_time = time.time()
+            if current_time - self.last_orderbook_log_time >= self.orderbook_log_interval:
+                self.market_client.log_orderbook_depth(self.yes_token_id)
+                self.market_client.log_orderbook_depth(self.no_token_id)
+                self.last_orderbook_log_time = current_time
             
             # Step B: The Arbitrage Math - Calculate limit prices using Best Ask (actual cost)
             limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_ask_YES, best_ask_NO)
