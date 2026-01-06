@@ -255,28 +255,74 @@ class TradingBot:
         return order_size_shares
     
     
-    def calculate_limit_prices(self, best_ask_YES: float, best_ask_NO: float) -> Tuple[float, float]:
+    def calculate_target_bid_prices(
+        self, 
+        best_bid_YES: float, 
+        best_ask_YES: float, 
+        best_bid_NO: float, 
+        best_ask_NO: float
+    ) -> Optional[Tuple[float, float, str]]:
         """
-        Calculate limit prices using the Golden Rule (based on Best Ask prices)
+        Calculate target bid prices for Maker strategy (Priority Legging)
         
-        The Shift: Calculate using Best Ask prices (actual cost to buy)
-        Target Sum: 0.99 (1% profit margin)
-        - If Best_Ask_YES + Best_Ask_NO < 0.99, we can instantly market buy and lock profit
-        - limit_price_YES = best_ask_YES (or slightly below for limit order)
-        - limit_price_NO = 0.99 - best_ask_YES (or slightly below for limit order)
+        Maker Strategy: Place Limit Bids to force-capture Golden Rule profit
+        - Find the "Expensive Side" (higher Best Ask)
+        - Target_Price_High = Best_Ask_High_Side - 0.01 (or Best_Bid_High_Side + 0.0001)
+        - Target_Price_Low = 0.99 - Target_Price_High
+        - Goal: Total_Cost = 0.99 (1% profit margin)
         
         Args:
+            best_bid_YES: Best bid price for YES token (highest buyer)
             best_ask_YES: Best ask price for YES token (lowest seller)
+            best_bid_NO: Best bid price for NO token (highest buyer)
             best_ask_NO: Best ask price for NO token (lowest seller)
             
         Returns:
-            Tuple of (limit_price_YES, limit_price_NO)
+            Tuple of (target_bid_YES, target_bid_NO, expensive_side) or None if invalid
         """
-        # Use Best Ask prices (actual cost to buy)
-        limit_price_YES = best_ask_YES
-        limit_price_NO = 0.99 - best_ask_YES
+        # Determine the "Expensive Side" (higher Best Ask)
+        if best_ask_YES >= best_ask_NO:
+            expensive_side = "YES"
+            expensive_ask = best_ask_YES
+            expensive_bid = best_bid_YES
+            cheap_ask = best_ask_NO
+            cheap_bid = best_bid_NO
+        else:
+            expensive_side = "NO"
+            expensive_ask = best_ask_NO
+            expensive_bid = best_bid_NO
+            cheap_ask = best_ask_YES
+            cheap_bid = best_bid_YES
         
-        return (limit_price_YES, limit_price_NO)
+        # Calculate Target_Price_High (for expensive side)
+        # Strategy: Best_Ask_High_Side - 0.01 OR Best_Bid_High_Side + 0.0001 (whichever is higher)
+        target_high_via_ask = expensive_ask - 0.01
+        target_high_via_bid = expensive_bid + 0.0001
+        target_price_high = max(target_high_via_ask, target_high_via_bid)
+        
+        # Ensure target doesn't exceed 0.90 (safety limit)
+        target_price_high = min(target_price_high, 0.90)
+        
+        # Calculate Target_Price_Low (for cheap side)
+        target_price_low = 0.99 - target_price_high
+        
+        # Ensure target doesn't go below 0.10 (safety limit)
+        target_price_low = max(target_price_low, 0.10)
+        
+        # Verify the sum is exactly 0.99
+        if abs((target_price_high + target_price_low) - 0.99) > 0.001:
+            logger.warning(f"Target price calculation error: {target_price_high:.4f} + {target_price_low:.4f} != 0.99")
+            return None
+        
+        # Map back to YES/NO
+        if expensive_side == "YES":
+            target_bid_YES = target_price_high
+            target_bid_NO = target_price_low
+        else:
+            target_bid_YES = target_price_low
+            target_bid_NO = target_price_high
+        
+        return (target_bid_YES, target_bid_NO, expensive_side)
     
     def _place_single_order(self, side: str, token_id: str, price: float) -> bool:
         """
@@ -328,84 +374,120 @@ class TradingBot:
             logger.error(f"✗ Order failed: {side}")
             return False
     
-    def place_balanced_entry(self, limit_price_YES: float, limit_price_NO: float) -> bool:
+    def place_balanced_entry(
+        self, 
+        target_bid_YES: float, 
+        target_bid_NO: float, 
+        expensive_side: str
+    ) -> bool:
         """
-        Place balanced entry when inventory is 0-0
-        Aim to place limit orders on BOTH sides, prioritizing higher-priced side first
+        Place balanced entry when inventory is 0-0 (Maker Strategy: Priority Legging)
+        
+        Step 1: Place Limit Buy for the Higher Priced Token first
+        Step 2: Monitor the order. As soon as it starts filling, place Limit Buy for Lower Priced Token
+        Step 3: Always maintain "Shares Balance"
         
         Args:
-            limit_price_YES: Limit price for YES token
-            limit_price_NO: Limit price for NO token
+            target_bid_YES: Target bid price for YES token
+            target_bid_NO: Target bid price for NO token
+            expensive_side: "YES" or "NO" (the higher-priced side)
             
         Returns:
             True if at least one order placed, False otherwise
         """
-        # Determine which side is higher priced (prioritize this one)
-        if limit_price_YES >= limit_price_NO:
+        # Step 1: Place Limit Buy for Higher Priced Token first
+        if expensive_side == "YES":
             first_side = "YES"
             first_token_id = self.yes_token_id
-            first_price = limit_price_YES
+            first_price = target_bid_YES
             second_side = "NO"
             second_token_id = self.no_token_id
-            second_price = limit_price_NO
+            second_price = target_bid_NO
         else:
             first_side = "NO"
             first_token_id = self.no_token_id
-            first_price = limit_price_NO
+            first_price = target_bid_NO
             second_side = "YES"
             second_token_id = self.yes_token_id
-            second_price = limit_price_YES
+            second_price = target_bid_YES
+        
+        # Check for active orders on this side (order locking)
+        if self.has_active_order_for_side(first_side):
+            logger.info(f"[MAKER] Active order exists for {first_side} - skipping to avoid stacking")
+            return False
         
         # Place first order (higher-priced side)
         first_order_size = self.calculate_order_size(first_price)
-        logger.info(f"Balanced Entry: Placing limit buy for {first_side} at {first_price:.4f} ({first_order_size:.2f} shares)")
+        logger.info(
+            f"[MAKER] Priority Legging: Placing limit bid for {first_side} "
+            f"at {first_price:.4f} ({first_order_size:.2f} shares)"
+        )
         
-        result1 = self.market_client.place_limit_order(
+        result1 = self._place_single_order(
             first_token_id,
-            "BUY",
+            first_side,
             first_price,
             first_order_size
         )
         
         success = False
         if result1:
-            order_id = result1.get("order_id") or result1.get("id") or result1.get("orderId") or "Unknown"
-            self.inventory[first_side] += first_order_size
-            self.entry_costs[first_side] = first_price
-            logger.info(f"✓ Order placed: {first_side} {first_order_size:.2f} shares at {first_price:.4f} | Order ID: {order_id}")
+            logger.info(
+                f"[MAKER] Target Locked: {first_side} @ {first_price:.4f} | "
+                f"Next: {second_side} @ {second_price:.4f} | Sum: 0.99"
+            )
             success = True
         
-        # Try to place second order (lower-priced side) for better balance
-        # Small delay to avoid order stacking
+        # Step 2: Place Limit Buy for Lower Priced Token (small delay to avoid stacking)
         time.sleep(1)
         
-        second_order_size = self.calculate_order_size(second_price)
-        logger.info(f"Balanced Entry: Placing limit buy for {second_side} at {second_price:.4f} ({second_order_size:.2f} shares)")
-        
-        result2 = self.market_client.place_limit_order(
-            second_token_id,
-            "BUY",
-            second_price,
-            second_order_size
-        )
-        
-        if result2:
-            order_id = result2.get("order_id") or result2.get("id") or result2.get("orderId") or "Unknown"
-            self.inventory[second_side] += second_order_size
-            self.entry_costs[second_side] = second_price
-            logger.info(f"✓ Order placed: {second_side} {second_order_size:.2f} shares at {second_price:.4f} | Order ID: {order_id}")
-            success = True
+        # Check for active orders on this side (order locking)
+        if not self.has_active_order_for_side(second_side):
+            second_order_size = self.calculate_order_size(second_price)
+            logger.info(
+                f"[MAKER] Priority Legging: Placing limit bid for {second_side} "
+                f"at {second_price:.4f} ({second_order_size:.2f} shares)"
+            )
+            
+            result2 = self._place_single_order(
+                second_token_id,
+                second_side,
+                second_price,
+                second_order_size
+            )
+            
+            if result2:
+                logger.info(
+                    f"[MAKER] Target Locked: {first_side} @ {first_price:.4f} | "
+                    f"{second_side} @ {second_price:.4f} | Sum: 0.99"
+                )
+                success = True
         
         return success
     
-    def place_rebalancing_order(self, limit_price_YES: float, limit_price_NO: float) -> bool:
+    def place_rebalancing_order(
+        self, 
+        target_bid_YES: float, 
+        target_bid_NO: float,
+        best_bid_YES: float,
+        best_ask_YES: float,
+        best_bid_NO: float,
+        best_ask_NO: float
+    ) -> bool:
         """
-        Place rebalancing order to maintain inventory balance
+        Place rebalancing order to maintain inventory balance (Maker Strategy)
+        
         Priority: If imbalance > 0.5 shares, focus on bringing inventory back to balance
+        The next order's price must be calculated using Actual Entry Cost of already held shares
+        to ensure final set cost is < 1.00
         
         Args:
-            limit_price_YES: Limit price for YES token
-            limit_price_NO: Limit price for NO token
+            target_bid_YES: Target bid price for YES token
+            target_bid_NO: Target bid price for NO token
+            best_bid_YES: Best bid price for YES token
+            best_ask_YES: Best ask price for YES token
+            best_bid_NO: Best bid price for NO token
+            best_ask_NO: Best ask price for NO token
             
         Returns:
             True if order placed, False otherwise
@@ -414,16 +496,29 @@ class TradingBot:
         no_shares = self.inventory["NO"]
         imbalance = self.get_inventory_imbalance()
         
+        # Calculate weighted average entry cost for held shares
+        yes_entry_cost = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 and yes_shares > 0 else 0.0
+        no_entry_cost = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 and no_shares > 0 else 0.0
+        
         # Determine which side needs rebalancing
         if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
             # We have too many YES - need to buy NO to balance
-            entry_cost_YES = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 else limit_price_YES
-            max_price_NO = 0.99 - entry_cost_YES
-            limit_price_NO = min(limit_price_NO, max_price_NO)
+            # Calculate max price for NO using actual entry cost of YES
+            if yes_entry_cost > 0:
+                max_price_NO = 0.99 - yes_entry_cost
+            else:
+                # No YES entry cost yet, use target bid
+                max_price_NO = target_bid_NO
+            
+            # Use the lower of target bid or max price (safety)
+            limit_price_NO = min(target_bid_NO, max_price_NO)
             
             # Safety check: Never buy if sum exceeds 1.00
-            if entry_cost_YES + limit_price_NO >= 1.00:
-                logger.warning(f"Rebalancing blocked: YES cost {entry_cost_YES:.4f} + NO price {limit_price_NO:.4f} >= 1.00")
+            if yes_entry_cost > 0 and yes_entry_cost + limit_price_NO >= 1.00:
+                logger.warning(
+                    f"[INVENTORY] Rebalancing blocked: YES cost {yes_entry_cost:.4f} + "
+                    f"NO price {limit_price_NO:.4f} >= 1.00"
+                )
                 return False
             
             # Calculate order size to bring closer to balance
@@ -431,22 +526,87 @@ class TradingBot:
             needed_shares = target_shares - no_shares
             order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_NO))
             
+            # Check for active orders (order locking)
+            if self.has_active_order_for_side("NO"):
+                logger.info("[INVENTORY] Active order exists for NO - skipping to avoid stacking")
+                return False
+            
             logger.info(
-                f"Rebalancing: {yes_shares:.2f} YES vs {no_shares:.2f} NO (imbalance: {imbalance:.2f}) | "
+                f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of NO | "
+                f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs {no_shares:.2f} NO | "
                 f"Buying NO at {limit_price_NO:.4f} ({order_size_shares:.2f} shares)"
             )
             
-            result = self.market_client.place_limit_order(
+            result = self._place_single_order(
                 self.no_token_id,
-                "BUY",
+                "NO",
                 limit_price_NO,
                 order_size_shares
             )
             
             if result:
-                order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
-                self.inventory["NO"] += order_size_shares
-                self.entry_costs["NO"] = limit_price_NO
+                logger.info(
+                    f"[INVENTORY] Rebalancing: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs "
+                    f"{no_shares + order_size_shares:.2f} NO @ {limit_price_NO:.4f} | "
+                    f"Total Cost: {yes_entry_cost + limit_price_NO:.4f}"
+                )
+                return True
+            return False
+            
+        elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
+            # We have too many NO - need to buy YES to balance
+            # Calculate max price for YES using actual entry cost of NO
+            if no_entry_cost > 0:
+                max_price_YES = 0.99 - no_entry_cost
+            else:
+                # No NO entry cost yet, use target bid
+                max_price_YES = target_bid_YES
+            
+            # Use the lower of target bid or max price (safety)
+            limit_price_YES = min(target_bid_YES, max_price_YES)
+            
+            # Safety check: Never buy if sum exceeds 1.00
+            if no_entry_cost > 0 and no_entry_cost + limit_price_YES >= 1.00:
+                logger.warning(
+                    f"[INVENTORY] Rebalancing blocked: NO cost {no_entry_cost:.4f} + "
+                    f"YES price {limit_price_YES:.4f} >= 1.00"
+                )
+                return False
+            
+            # Calculate order size to bring closer to balance
+            target_shares = no_shares  # Aim to match NO shares
+            needed_shares = target_shares - yes_shares
+            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_YES))
+            
+            # Check for active orders (order locking)
+            if self.has_active_order_for_side("YES"):
+                logger.info("[INVENTORY] Active order exists for YES - skipping to avoid stacking")
+                return False
+            
+            logger.info(
+                f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of YES | "
+                f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.4f} | "
+                f"Buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
+            )
+            
+            result = self._place_single_order(
+                self.yes_token_id,
+                "YES",
+                limit_price_YES,
+                order_size_shares
+            )
+            
+            if result:
+                logger.info(
+                    f"[INVENTORY] Rebalancing: {yes_shares + order_size_shares:.2f} YES @ {limit_price_YES:.4f} vs "
+                    f"{no_shares:.2f} NO @ {no_entry_cost:.4f} | "
+                    f"Total Cost: {no_entry_cost + limit_price_YES:.4f}"
+                )
+                return True
+            return False
+        else:
+            # Inventory is balanced (within tolerance)
+            return False
                 
                 # Track active order
                 self.active_orders["NO"] = {
@@ -530,10 +690,14 @@ class TradingBot:
         
         return orders_by_side
     
-    def check_and_refresh_stale_orders(self, limit_price_YES: float, limit_price_NO: float) -> bool:
+    def check_and_refresh_stale_orders(self, target_bid_YES: float, target_bid_NO: float) -> bool:
         """
-        Check for stale orders (> 10 seconds old) and refresh them
+        Check for stale orders (> 10 seconds old) and refresh them (Maker Strategy)
         Uses our own order tracking (self.active_orders) for accurate timing
+        
+        Args:
+            target_bid_YES: Target bid price for YES token (for recalculation after cancel)
+            target_bid_NO: Target bid price for NO token (for recalculation after cancel)
         
         Returns:
             True if any orders were refreshed, False otherwise
@@ -548,7 +712,7 @@ class TradingBot:
             if (current_time - tracked_time) > self.order_timeout_seconds:
                 order_id = self.active_orders["YES"].get("order_id")
                 if order_id:
-                    logger.warning(f"YES order {order_id} is stale (>10s) - canceling and refreshing...")
+                    logger.warning(f"[MAKER] YES order {order_id} is stale (>10s) - canceling and refreshing...")
                     self.market_client.cancel_order(order_id)
                     self.active_orders["YES"] = None  # Clear tracking
                     refreshed = True
@@ -558,7 +722,7 @@ class TradingBot:
             order_id = order.get("order_id") or order.get("id") or order.get("orderId")
             if order_id and self.active_orders["YES"] and self.active_orders["YES"].get("order_id") != order_id:
                 # Found an order we're not tracking - cancel it (orphaned order)
-                logger.warning(f"Found untracked YES order {order_id} - canceling...")
+                logger.warning(f"[MAKER] Found untracked YES order {order_id} - canceling...")
                 self.market_client.cancel_order(order_id)
                 refreshed = True
         
@@ -568,7 +732,7 @@ class TradingBot:
             if (current_time - tracked_time) > self.order_timeout_seconds:
                 order_id = self.active_orders["NO"].get("order_id")
                 if order_id:
-                    logger.warning(f"NO order {order_id} is stale (>10s) - canceling and refreshing...")
+                    logger.warning(f"[MAKER] NO order {order_id} is stale (>10s) - canceling and refreshing...")
                     self.market_client.cancel_order(order_id)
                     self.active_orders["NO"] = None  # Clear tracking
                     refreshed = True
@@ -578,7 +742,7 @@ class TradingBot:
             order_id = order.get("order_id") or order.get("id") or order.get("orderId")
             if order_id and self.active_orders["NO"] and self.active_orders["NO"].get("order_id") != order_id:
                 # Found an order we're not tracking - cancel it (orphaned order)
-                logger.warning(f"Found untracked NO order {order_id} - canceling...")
+                logger.warning(f"[MAKER] Found untracked NO order {order_id} - canceling...")
                 self.market_client.cancel_order(order_id)
                 refreshed = True
         
@@ -677,35 +841,49 @@ class TradingBot:
                 self.market_client.log_orderbook_depth(self.no_token_id)
                 self.last_orderbook_log_time = current_time
             
-            # Step B: The Arbitrage Math - Calculate limit prices using Best Ask (actual cost)
-            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_ask_YES, best_ask_NO)
+            # Step B: Maker Strategy - Calculate target bid prices (Priority Legging)
+            target_prices = self.calculate_target_bid_prices(
+                best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO
+            )
+            
+            if not target_prices:
+                logger.warning("[MAKER] Failed to calculate target bid prices - skipping cycle")
+                return
+            
+            target_bid_YES, target_bid_NO, expensive_side = target_prices
             
             # Check and refresh stale orders (> 10 seconds)
-            if self.check_and_refresh_stale_orders(limit_price_YES, limit_price_NO):
+            if self.check_and_refresh_stale_orders(target_bid_YES, target_bid_NO):
                 # Re-fetch prices after canceling stale orders
                 time.sleep(1)
                 prices = self.get_market_prices()
                 if prices:
                     best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO = prices
-                    limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_ask_YES, best_ask_NO)
-                    
-                    # Re-verify Golden Rule after refresh (using Best Ask prices)
-                    if not self.check_golden_rule(best_ask_YES, best_ask_NO):
-                        logger.warning("Golden Rule violated after order refresh - skipping trade")
+                    target_prices = self.calculate_target_bid_prices(
+                        best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO
+                    )
+                    if target_prices:
+                        target_bid_YES, target_bid_NO, expensive_side = target_prices
+                    else:
+                        logger.warning("[MAKER] Failed to recalculate target prices after refresh - skipping trade")
                         return
             
             # FILTER 1: Extreme Price Filter (0.10 - 0.90 range)
-            if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
+            if not self.check_price_extreme_filter(target_bid_YES, target_bid_NO):
                 return  # Skip this cycle
             
             # FILTER 2: Golden Rule Hard Stop (Sum < 1.00)
-            # Use Best Ask prices for Golden Rule (actual cost to buy)
-            if not self.check_golden_rule(best_ask_YES, best_ask_NO):
-                return  # Skip this cycle
+            # Verify target prices sum to 0.99 (Maker strategy guarantee)
+            if abs((target_bid_YES + target_bid_NO) - 0.99) > 0.001:
+                logger.warning(
+                    f"[MAKER] Target prices don't sum to 0.99: "
+                    f"{target_bid_YES:.4f} + {target_bid_NO:.4f} = {target_bid_YES + target_bid_NO:.4f}"
+                )
+                return
             
             # Calculate metrics for logging
-            # Golden Rule Sum: Best_Ask_YES + Best_Ask_NO (actual cost to buy)
-            price_sum = best_ask_YES + best_ask_NO
+            # Maker Strategy: Target Sum is always 0.99 (guaranteed profit)
+            target_sum = target_bid_YES + target_bid_NO
             yes_shares = self.inventory["YES"]
             no_shares = self.inventory["NO"]
             imbalance = self.get_inventory_imbalance()
@@ -716,14 +894,18 @@ class TradingBot:
             no_spread = best_ask_NO - best_bid_NO
             max_spread = max(yes_spread, no_spread)
             
-            # Enhanced logging every cycle - show both sides of the book
+            # Enhanced logging every cycle - show Maker strategy targets
             logger.info(
                 f"[Inventory] YES: {yes_shares:.2f} | NO: {no_shares:.2f} | Imbalance: {imbalance:.2f}"
             )
             logger.info(
+                f"[MAKER] Target Locked: YES @ {target_bid_YES:.4f} | NO @ {target_bid_NO:.4f} | "
+                f"Sum: {target_sum:.4f} | Expensive Side: {expensive_side}"
+            )
+            logger.info(
                 f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
                 f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
-                f"Sum (Ask): {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
+                f"Spread: YES={yes_spread:.4f} NO={no_spread:.4f}"
             )
             
             # Low liquidity warning if spread is too wide
