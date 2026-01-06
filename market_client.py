@@ -6,7 +6,7 @@ import logging
 import requests
 from typing import Dict, Optional, List, Tuple
 from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import ApiCredentials
+from py_clob_client.clob_types import ApiCreds
 from py_clob_client.constants import POLYGON
 from web3 import Web3
 from eth_account import Account
@@ -38,11 +38,11 @@ class MarketClient:
             )
             
             # Set API credentials for L2 authentication
-            # py-clob-client expects an ApiCredentials object, not a dictionary
+            # py-clob-client expects an ApiCreds object, not a dictionary
             if POLYMARKET_API_KEY and POLYMARKET_SECRET and POLYMARKET_PASSPHRASE:
-                # Create ApiCredentials object from environment variables
+                # Create ApiCreds object from environment variables
                 try:
-                    creds = ApiCredentials(
+                    creds = ApiCreds(
                         api_key=POLYMARKET_API_KEY,
                         api_secret=POLYMARKET_SECRET,
                         api_passphrase=POLYMARKET_PASSPHRASE
