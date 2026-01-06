@@ -410,24 +410,49 @@ class MarketScanner:
         
         return (yes_token_id, no_token_id)
     
+    def _get_today_date_string(self) -> str:
+        """
+        Get today's date string in Polymarket format (e.g., "Jan 3" or "Jan 03")
+        Polymarket uses format: "Bitcoin Up or Down [Month] [Day]"
+        
+        Returns:
+            Date string in format "Mon DD" (e.g., "Jan 3" or "Jan 03")
+        """
+        current_time = self.get_utc_now()
+        
+        # Format: Month abbreviation + Day (e.g., "Jan 3")
+        # Use %-d on Linux/Mac to remove zero-padding, but fallback to %d and strip manually
+        try:
+            # Try Linux/Mac format first (no zero-pad)
+            date_str = current_time.strftime("%b %-d")
+        except ValueError:
+            # Windows doesn't support %-d, so strip leading zero manually
+            date_str = current_time.strftime("%b %d").replace(" 0", " ")
+        
+        logger.debug(f"Today's date string: '{date_str}'")
+        return date_str
+    
     def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
-        Fetch ACTIVE "Bitcoin Up or Down" 15-minute markets using Gamma API with targeted search
-        Uses specific search queries to find the exact 15-minute prediction markets
+        Fetch ACTIVE "Bitcoin Up or Down [Today's Date]" 15-minute markets using Gamma API
+        Uses dynamic date-based search to find today's specific 15-minute prediction markets
         
         Args:
             max_markets: Maximum number of markets to check (default: 1000)
             
         Returns:
-            List of active "Bitcoin Up or Down" market dictionaries
+            List of active "Bitcoin Up or Down [Date]" market dictionaries
         """
         all_markets = []
         
-        # Strategy: Use specific search queries to target 15-minute "Up or Down" markets
-        # These markets ALWAYS have "Up or Down" in the title
+        # Calculate today's date string (e.g., "Jan 3")
+        today_date_str = self._get_today_date_string()
+        
+        # Strategy: Use dynamic date-based search to target today's specific markets
+        # Polymarket format: "Bitcoin Up or Down [Month] [Day]" (e.g., "Bitcoin Up or Down Jan 3")
         search_queries = [
-            "Bitcoin Up or Down",  # Priority 1: Exact phrase for 15-minute markets
-            "BTC Up or Down"       # Priority 2: Alternative format
+            f"Bitcoin Up or Down {today_date_str}",  # Primary: Exact format with today's date
+            f"BTC Up or Down {today_date_str}"       # Fallback: Alternative format
         ]
         
         for search_query in search_queries:
@@ -446,13 +471,10 @@ class MarketScanner:
                         all_markets.append(market)
             else:
                 logger.warning(f"No markets found with search query '{search_query}'")
-            
-            # If we found markets with the first query, we might not need the second
-            # But we'll still try both to be thorough
         
         logger.info(
-            f"Fetched {len(all_markets)} total 'Up or Down' BTC markets from Gamma API "
-            f"(targeted server-side search)"
+            f"Fetched {len(all_markets)} total 'Up or Down' BTC markets for {today_date_str} "
+            f"from Gamma API (date-targeted server-side search)"
         )
         return all_markets
     

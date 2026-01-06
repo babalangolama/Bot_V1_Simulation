@@ -552,15 +552,27 @@ class MarketClient:
                 # Add search query if provided (server-side filtering)
                 if search_query:
                     params['q'] = search_query
-                    logger.debug(
+                    logger.info(
                         f"Fetching Gamma API page {page_count} "
                         f"(offset={offset}, limit={limit}, search='{search_query}')..."
                     )
                 else:
                     logger.debug(f"Fetching Gamma API page {page_count} (offset={offset}, limit={limit})...")
                 
+                # Log the actual URL being called to verify parameters are included
+                from urllib.parse import urlencode
+                query_string = urlencode(params)
+                full_url = f"{base_url}?{query_string}"
+                logger.debug(f"HTTP Request URL: {full_url}")
+                
                 response = requests.get(base_url, params=params, timeout=30)
                 response.raise_for_status()
+                
+                # Verify the request URL included our parameters
+                if search_query and search_query not in str(response.request.url):
+                    logger.warning(
+                        f"⚠️  WARNING: Search query '{search_query}' may not be in request URL: {response.request.url}"
+                    )
                 
                 data = response.json()
                 
