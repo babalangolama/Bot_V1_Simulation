@@ -25,10 +25,12 @@ POLYGON_RPC_URL = os.getenv("POLYGON_RPC_URL", "https://polygon-rpc.com")
 CHAIN_ID = 137  # Polygon Mainnet
 
 # Trading Parameters
-MIN_ORDER_SIZE_USD = 6.0  # Minimum order size in USD
-MAX_ORDER_SIZE_USD = 30.0  # Maximum order size in USD
+MIN_ORDER_SIZE_USD = 1.0  # Minimum order size in USD
+MAX_ORDER_SIZE_USD = 6.0  # Maximum order size in USD
+MIN_SHARES = 5.0  # Polymarket minimum shares per order
+MAX_PRICE = 0.90  # Maximum price for either side (extreme price filter)
 TARGET_MARGIN = 0.01  # Safety margin (0.99 threshold = 1 - TARGET_MARGIN)
-INVENTORY_IMBALANCE_THRESHOLD = 0.10  # 10% imbalance triggers urgent rebalance
+MAX_IMBALANCE_SHARES = 0.5  # Maximum allowed difference between YES and NO shares
 
 # Order Execution Parameters
 MIN_SLEEP_SECONDS = 2  # Minimum sleep between orders

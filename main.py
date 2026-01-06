@@ -12,7 +12,11 @@ from config import (
     STRATEGY_LOOP_INTERVAL_SECONDS,
     LOG_LEVEL,
     MIN_ORDER_SIZE_USD,
-    MAX_ORDER_SIZE_USD
+    MAX_ORDER_SIZE_USD,
+    MIN_SHARES,
+    MAX_PRICE,
+    MAX_IMBALANCE_SHARES,
+    MAX_PORTFOLIO_USAGE_PCT
 )
 
 logging.basicConfig(
@@ -48,10 +52,19 @@ class TradingBot:
             "NO": 0.0
         }
         
+        # Capital tracking
+        self.initial_capital = 0.0
+        self.current_exposure = 0.0
+        
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
             self.scanner = MarketScanner(self.market_client)
+            
+            # Get initial capital
+            self.initial_capital = self.market_client.get_usdc_balance()
+            logger.info(f"Initial capital: ${self.initial_capital:.2f}")
+            
             logger.info("TradingBot initialized successfully")
         except Exception as e:
             logger.error(f"Failed to initialize TradingBot: {e}")
@@ -133,10 +146,13 @@ class TradingBot:
         
         return time_remaining_minutes * 60.0
     
-    def should_stop_trading(self) -> bool:
+    def should_stop_trading(self, allow_rebalancing: bool = False) -> bool:
         """
-        Check if we should stop placing new orders (60 seconds before market ends)
+        Check if we should stop trading (e.g., market closing soon)
         
+        Args:
+            allow_rebalancing: If True, allow one final rebalancing trade in last 60 seconds if imbalance exists
+            
         Returns:
             True if should stop, False otherwise
         """
@@ -144,7 +160,86 @@ class TradingBot:
         if time_remaining is None:
             return False
         
-        return time_remaining <= 60.0  # Stop 60 seconds before end
+        # Last minute rule: Stop new positions, but allow rebalancing if imbalance > 0.5
+        if time_remaining <= 60.0:
+            if allow_rebalancing:
+                imbalance = abs(self.inventory["YES"] - self.inventory["NO"])
+                if imbalance > MAX_IMBALANCE_SHARES:
+                    logger.warning(f"Last minute rebalancing allowed: imbalance {imbalance:.2f} > {MAX_IMBALANCE_SHARES}")
+                    return False  # Allow one final rebalancing
+            return True  # Stop new positions
+        
+        return False
+    
+    def get_inventory_imbalance(self) -> float:
+        """Calculate inventory imbalance (absolute difference between YES and NO shares)"""
+        return abs(self.inventory["YES"] - self.inventory["NO"])
+    
+    def get_capital_utilization(self) -> float:
+        """Calculate current capital utilization percentage"""
+        if self.initial_capital <= 0:
+            return 0.0
+        
+        # Calculate current exposure: (YES shares * YES price) + (NO shares * NO price)
+        yes_value = self.inventory["YES"] * (self.entry_costs["YES"] if self.entry_costs["YES"] > 0 else 0.5)
+        no_value = self.inventory["NO"] * (self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else 0.5)
+        self.current_exposure = yes_value + no_value
+        
+        utilization = (self.current_exposure / self.initial_capital) * 100.0
+        return utilization
+    
+    def check_price_extreme_filter(self, price_YES: float, price_NO: float) -> bool:
+        """
+        Check if prices are within acceptable range (0.10 - 0.90)
+        
+        Returns:
+            True if prices are acceptable, False if extreme
+        """
+        if price_YES > MAX_PRICE or price_NO > MAX_PRICE:
+            logger.warning(f"Extreme price filter: YES={price_YES:.4f} or NO={price_NO:.4f} > {MAX_PRICE}")
+            return False
+        if price_YES < 0.10 or price_NO < 0.10:
+            logger.warning(f"Extreme price filter: YES={price_YES:.4f} or NO={price_NO:.4f} < 0.10")
+            return False
+        return True
+    
+    def check_golden_rule(self, price_YES: float, price_NO: float) -> bool:
+        """
+        Hard stop: Verify Price_YES + Price_NO < 1.00
+        
+        Returns:
+            True if safe to trade, False otherwise
+        """
+        price_sum = price_YES + price_NO
+        if price_sum >= 1.00:
+            logger.warning(f"Golden Rule violation: Sum {price_sum:.4f} >= 1.00")
+            return False
+        return True
+    
+    def calculate_order_size(self, price: float) -> float:
+        """
+        Calculate order size ensuring it meets minimums:
+        - Between $1 and $6 USD
+        - At least 5 shares (Polymarket minimum)
+        
+        Returns:
+            Order size in shares
+        """
+        import random
+        
+        # Random order size in USD
+        order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
+        order_size_shares = order_size_usd / price
+        
+        # Ensure minimum 5 shares
+        if order_size_shares < MIN_SHARES:
+            order_size_shares = MIN_SHARES
+            # Recalculate USD value
+            order_size_usd = order_size_shares * price
+            logger.debug(f"Adjusted order size to meet minimum: {order_size_shares:.2f} shares (${order_size_usd:.2f})")
+        
+        return order_size_shares
+    
     
     def calculate_limit_prices(self, best_bid_YES: float, best_bid_NO: float) -> Tuple[float, float]:
         """
@@ -169,67 +264,77 @@ class TradingBot:
     def place_balanced_entry(self, limit_price_YES: float, limit_price_NO: float) -> bool:
         """
         Place balanced entry when inventory is 0-0
-        Place limit buy for the higher-priced side first
+        Aim to place limit orders on BOTH sides, prioritizing higher-priced side first
         
         Args:
             limit_price_YES: Limit price for YES token
             limit_price_NO: Limit price for NO token
             
         Returns:
-            True if order placed, False otherwise
+            True if at least one order placed, False otherwise
         """
-        # Determine which side is higher priced
+        # Determine which side is higher priced (prioritize this one)
         if limit_price_YES >= limit_price_NO:
-            # YES is higher or equal - buy YES first
-            side = "YES"
-            token_id = self.yes_token_id
-            price = limit_price_YES
+            first_side = "YES"
+            first_token_id = self.yes_token_id
+            first_price = limit_price_YES
+            second_side = "NO"
+            second_token_id = self.no_token_id
+            second_price = limit_price_NO
         else:
-            # NO is higher - buy NO first
-            side = "NO"
-            token_id = self.no_token_id
-            price = limit_price_NO
+            first_side = "NO"
+            first_token_id = self.no_token_id
+            first_price = limit_price_NO
+            second_side = "YES"
+            second_token_id = self.yes_token_id
+            second_price = limit_price_YES
         
-        # Calculate order size (random between MIN and MAX USD)
-        import random
-        order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
-        order_size_shares = order_size_usd / price
+        # Place first order (higher-priced side)
+        first_order_size = self.calculate_order_size(first_price)
+        logger.info(f"Balanced Entry: Placing limit buy for {first_side} at {first_price:.4f} ({first_order_size:.2f} shares)")
         
-        logger.info(f"Balanced Entry: Placing limit buy for {side} at {price:.4f} ({order_size_shares:.2f} shares)")
-        
-        result = self.market_client.place_limit_order(
-            token_id,
+        result1 = self.market_client.place_limit_order(
+            first_token_id,
             "BUY",
-            price,
-            order_size_shares
+            first_price,
+            first_order_size
         )
         
-        if result:
-            # Extract order ID from response
-            order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
-            
-            # Update inventory and entry cost
-            self.inventory[side] += order_size_shares
-            self.entry_costs[side] = price
-            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f} | Order ID: {order_id}")
-            return True
-        else:
-            logger.error(f"✗ Order failed: {side}")
-            return False
+        success = False
+        if result1:
+            order_id = result1.get("order_id") or result1.get("id") or result1.get("orderId") or "Unknown"
+            self.inventory[first_side] += first_order_size
+            self.entry_costs[first_side] = first_price
+            logger.info(f"✓ Order placed: {first_side} {first_order_size:.2f} shares at {first_price:.4f} | Order ID: {order_id}")
+            success = True
+        
+        # Try to place second order (lower-priced side) for better balance
+        # Small delay to avoid order stacking
+        time.sleep(1)
+        
+        second_order_size = self.calculate_order_size(second_price)
+        logger.info(f"Balanced Entry: Placing limit buy for {second_side} at {second_price:.4f} ({second_order_size:.2f} shares)")
+        
+        result2 = self.market_client.place_limit_order(
+            second_token_id,
+            "BUY",
+            second_price,
+            second_order_size
+        )
+        
+        if result2:
+            order_id = result2.get("order_id") or result2.get("id") or result2.get("orderId") or "Unknown"
+            self.inventory[second_side] += second_order_size
+            self.entry_costs[second_side] = second_price
+            logger.info(f"✓ Order placed: {second_side} {second_order_size:.2f} shares at {second_price:.4f} | Order ID: {order_id}")
+            success = True
+        
+        return success
     
     def place_rebalancing_order(self, limit_price_YES: float, limit_price_NO: float) -> bool:
         """
-        Place rebalancing order when we hold one side (Legging-In)
-        
-        If we hold YES:
-        - Calculate Max_Price_NO = 0.99 - Entry_Cost_YES
-        - Place Limit Buy for NO at min(best_bid_NO, Max_Price_NO)
-        
-        If we hold NO:
-        - Calculate Max_Price_YES = 0.99 - Entry_Cost_NO
-        - Place Limit Buy for YES at min(best_bid_YES, Max_Price_YES)
-        
-        NEVER buy if sum of prices exceeds 1.00
+        Place rebalancing order to maintain inventory balance
+        Priority: If imbalance > 0.5 shares, focus on bringing inventory back to balance
         
         Args:
             limit_price_YES: Limit price for YES token
@@ -240,31 +345,28 @@ class TradingBot:
         """
         yes_shares = self.inventory["YES"]
         no_shares = self.inventory["NO"]
+        imbalance = self.get_inventory_imbalance()
         
-        if yes_shares > 0.01 and no_shares < 0.01:
-            # We hold YES - need to buy NO
-            entry_cost_YES = self.entry_costs["YES"]
+        # Determine which side needs rebalancing
+        if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
+            # We have too many YES - need to buy NO to balance
+            entry_cost_YES = self.entry_costs["YES"] if self.entry_costs["YES"] > 0 else limit_price_YES
             max_price_NO = 0.99 - entry_cost_YES
-            
-            # Use the minimum of best_bid_NO and max_price_NO
             limit_price_NO = min(limit_price_NO, max_price_NO)
             
             # Safety check: Never buy if sum exceeds 1.00
-            if entry_cost_YES + limit_price_NO > 1.00:
-                logger.warning(
-                    f"Rebalancing blocked: YES cost {entry_cost_YES:.4f} + NO price {limit_price_NO:.4f} = "
-                    f"{entry_cost_YES + limit_price_NO:.4f} > 1.00"
-                )
+            if entry_cost_YES + limit_price_NO >= 1.00:
+                logger.warning(f"Rebalancing blocked: YES cost {entry_cost_YES:.4f} + NO price {limit_price_NO:.4f} >= 1.00")
                 return False
             
-            # Calculate order size
-            import random
-            order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
-            order_size_shares = order_size_usd / limit_price_NO
+            # Calculate order size to bring closer to balance
+            target_shares = yes_shares  # Aim to match YES shares
+            needed_shares = target_shares - no_shares
+            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_NO))
             
             logger.info(
-                f"Rebalancing (Legging-In): We hold {yes_shares:.2f} YES at {entry_cost_YES:.4f}, "
-                f"buying NO at {limit_price_NO:.4f} ({order_size_shares:.2f} shares)"
+                f"Rebalancing: {yes_shares:.2f} YES vs {no_shares:.2f} NO (imbalance: {imbalance:.2f}) | "
+                f"Buying NO at {limit_price_NO:.4f} ({order_size_shares:.2f} shares)"
             )
             
             result = self.market_client.place_limit_order(
@@ -275,41 +377,34 @@ class TradingBot:
             )
             
             if result:
-                # Extract order ID from response
                 order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
-                
                 self.inventory["NO"] += order_size_shares
                 self.entry_costs["NO"] = limit_price_NO
                 logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f} | Order ID: {order_id}")
                 return True
             else:
-                logger.error("✗ Rebalancing order failed")
+                logger.error("✗ Rebalancing order failed: NO")
                 return False
         
-        elif no_shares > 0.01 and yes_shares < 0.01:
-            # We hold NO - need to buy YES
-            entry_cost_NO = self.entry_costs["NO"]
+        elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
+            # We have too many NO - need to buy YES to balance
+            entry_cost_NO = self.entry_costs["NO"] if self.entry_costs["NO"] > 0 else limit_price_NO
             max_price_YES = 0.99 - entry_cost_NO
-            
-            # Use the minimum of best_bid_YES and max_price_YES
             limit_price_YES = min(limit_price_YES, max_price_YES)
             
             # Safety check: Never buy if sum exceeds 1.00
-            if entry_cost_NO + limit_price_YES > 1.00:
-                logger.warning(
-                    f"Rebalancing blocked: NO cost {entry_cost_NO:.4f} + YES price {limit_price_YES:.4f} = "
-                    f"{entry_cost_NO + limit_price_YES:.4f} > 1.00"
-                )
+            if entry_cost_NO + limit_price_YES >= 1.00:
+                logger.warning(f"Rebalancing blocked: NO cost {entry_cost_NO:.4f} + YES price {limit_price_YES:.4f} >= 1.00")
                 return False
             
-            # Calculate order size
-            import random
-            order_size_usd = random.uniform(MIN_ORDER_SIZE_USD, MAX_ORDER_SIZE_USD)
-            order_size_shares = order_size_usd / limit_price_YES
+            # Calculate order size to bring closer to balance
+            target_shares = no_shares  # Aim to match NO shares
+            needed_shares = target_shares - yes_shares
+            order_size_shares = min(needed_shares, self.calculate_order_size(limit_price_YES))
             
             logger.info(
-                f"Rebalancing (Legging-In): We hold {no_shares:.2f} NO at {entry_cost_NO:.4f}, "
-                f"buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
+                f"Rebalancing: {yes_shares:.2f} YES vs {no_shares:.2f} NO (imbalance: {imbalance:.2f}) | "
+                f"Buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
             )
             
             result = self.market_client.place_limit_order(
@@ -320,22 +415,21 @@ class TradingBot:
             )
             
             if result:
-                # Extract order ID from response
                 order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
-                
                 self.inventory["YES"] += order_size_shares
                 self.entry_costs["YES"] = limit_price_YES
                 logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f} | Order ID: {order_id}")
                 return True
             else:
-                logger.error("✗ Rebalancing order failed")
+                logger.error("✗ Rebalancing order failed: YES")
                 return False
         
-        # Already balanced or no inventory
+        # Inventory is balanced (imbalance <= 0.5 shares)
+        logger.debug(f"Inventory balanced: YES={yes_shares:.2f}, NO={no_shares:.2f}, imbalance={imbalance:.2f}")
         return False
     
     def execute_trading_cycle(self):
-        """Execute one cycle of the Golden Rule strategy"""
+        """Execute one cycle of the Golden Rule strategy with all safety filters"""
         try:
             # Check for open orders - if any exist, wait and skip
             open_orders = self.market_client.get_open_orders()
@@ -364,11 +458,6 @@ class TradingBot:
                 # Re-check time after re-scanning
                 time_remaining_seconds = self.get_time_remaining_seconds()
             
-            # Check if we should stop trading (60 seconds before end)
-            if time_remaining_seconds is not None and time_remaining_seconds <= 60.0:
-                logger.warning(f"Market ending in {time_remaining_seconds:.1f} seconds - stopping new orders")
-                return
-            
             # Step A: Market Pulse - Get best bids for both sides
             prices = self.get_market_prices()
             if not prices:
@@ -380,31 +469,61 @@ class TradingBot:
             # Step B: The Arbitrage Math - Calculate limit prices
             limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
             
-            # Calculate sum for logging
+            # FILTER 1: Extreme Price Filter (0.10 - 0.90 range)
+            if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
+                return  # Skip this cycle
+            
+            # FILTER 2: Golden Rule Hard Stop (Sum < 1.00)
+            if not self.check_golden_rule(limit_price_YES, limit_price_NO):
+                return  # Skip this cycle
+            
+            # Calculate metrics for logging
             price_sum = limit_price_YES + limit_price_NO
-            safe_to_trade = price_sum <= 1.00
-            
-            # Log status line
-            logger.info(
-                f"[YES: {limit_price_YES:.2f} | NO: {limit_price_NO:.2f} | Sum: {price_sum:.2f}] "
-                f"{'✅ Safe to Trade' if safe_to_trade else '❌ Sum > 1.00'}"
-            )
-            
-            # Safety check: Never trade if sum > 1.00
-            if not safe_to_trade:
-                logger.warning(f"Price sum {price_sum:.2f} > 1.00 - skipping trade")
-                return
-            
-            # Step C & D: Balanced Entry or Rebalancing
             yes_shares = self.inventory["YES"]
             no_shares = self.inventory["NO"]
+            imbalance = self.get_inventory_imbalance()
+            capital_util = self.get_capital_utilization()
             
+            # Comprehensive status logging
+            logger.info(
+                f"[Status] YES: {yes_shares:.2f} @ {limit_price_YES:.4f} | "
+                f"NO: {no_shares:.2f} @ {limit_price_NO:.4f} | "
+                f"Sum: {price_sum:.4f} | Imbalance: {imbalance:.2f}"
+            )
+            logger.info(
+                f"[Limits] Capital Used: {capital_util:.1f}% | Time Left: {time_remaining_seconds:.0f}s"
+            )
+            
+            # FILTER 3: Capital Utilization Limit (85%)
+            if capital_util >= MAX_PORTFOLIO_USAGE_PCT * 100:
+                # Exception: Allow one final rebalancing if imbalance exists
+                if imbalance > MAX_IMBALANCE_SHARES:
+                    logger.warning(f"Capital limit reached ({capital_util:.1f}%), but allowing rebalancing (imbalance: {imbalance:.2f})")
+                else:
+                    logger.warning(f"Capital limit reached ({capital_util:.1f}%) - stopping new trades")
+                    return
+            
+            # FILTER 4: Last Minute Rule (60 seconds)
+            # Exception: Allow rebalancing if imbalance > 0.5
+            allow_rebalancing = imbalance > MAX_IMBALANCE_SHARES
+            if self.should_stop_trading(allow_rebalancing=allow_rebalancing):
+                if not allow_rebalancing:
+                    logger.warning(f"Market ending in {time_remaining_seconds:.1f} seconds - stopping new orders")
+                    return
+                else:
+                    logger.warning(f"Market ending soon, but allowing final rebalancing (imbalance: {imbalance:.2f})")
+            
+            # Step C & D: Balanced Entry or Rebalancing
             if yes_shares < 0.01 and no_shares < 0.01:
                 # Step C: Balanced Entry (inventory is 0-0)
                 self.place_balanced_entry(limit_price_YES, limit_price_NO)
             else:
                 # Step D: Rebalancing (Legging-In)
-                self.place_rebalancing_order(limit_price_YES, limit_price_NO)
+                # Only rebalance if imbalance > 0.5 shares
+                if imbalance > MAX_IMBALANCE_SHARES:
+                    self.place_rebalancing_order(limit_price_YES, limit_price_NO)
+                else:
+                    logger.debug(f"Inventory balanced (imbalance: {imbalance:.2f} <= {MAX_IMBALANCE_SHARES})")
         
         except Exception as e:
             logger.error(f"Error in trading cycle: {e}", exc_info=True)
