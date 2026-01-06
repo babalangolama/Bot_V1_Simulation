@@ -330,6 +330,7 @@ class MarketClient:
     def get_markets(self, active_only: bool = True, **kwargs) -> List[Dict]:
         """
         Get list of ACTIVE markets from Polymarket (forces active=True to avoid archived markets)
+        Uses raw HTTP request if library doesn't support parameters
         
         Args:
             active_only: Force fetch only active markets (default: True)
@@ -339,54 +340,121 @@ class MarketClient:
             List of market dictionaries or dict with pagination info
         """
         try:
-            # FORCE active markets - try multiple parameter formats
-            params = kwargs.copy()
+            # Build query parameters dictionary
+            query_params = {}
             
+            # Add kwargs first (e.g., next_cursor)
+            query_params.update(kwargs)
+            
+            # FORCE active markets if active_only is True
             if active_only:
-                # Try different parameter names that might work
-                # Priority: active=True, then closed=False, then active_only=True
-                if "active" not in params and "closed" not in params and "active_only" not in params:
-                    # Try active=True first (most common)
-                    try:
-                        params["active"] = True
-                        result = self.client.get_markets(**params)
-                        logger.debug("Successfully fetched markets with active=True")
-                        return result
-                    except (TypeError, ValueError) as e:
-                        logger.debug(f"active=True failed: {e}, trying closed=False")
-                        # Remove active and try closed=False
-                        params.pop("active", None)
-                        params["closed"] = False
-                        try:
-                            result = self.client.get_markets(**params)
-                            logger.debug("Successfully fetched markets with closed=False")
-                            return result
-                        except (TypeError, ValueError) as e2:
-                            logger.debug(f"closed=False failed: {e2}, trying active_only=True")
-                            # Remove closed and try active_only
-                            params.pop("closed", None)
-                            params["active_only"] = True
-                            try:
-                                result = self.client.get_markets(**params)
-                                logger.debug("Successfully fetched markets with active_only=True")
-                                return result
-                            except (TypeError, ValueError) as e3:
-                                logger.warning(f"All active filters failed, using basic call: {e3}")
-                                # Last resort: pass through kwargs as-is
-                                result = self.client.get_markets(**kwargs)
-                                return result
-                else:
-                    # User provided their own active/closed params, use them
-                    result = self.client.get_markets(**params)
-                    return result
-            else:
-                # User explicitly wants all markets (including closed)
-                result = self.client.get_markets(**kwargs)
+                # Remove any conflicting parameters
+                query_params.pop("closed", None)
+                query_params.pop("archived", None)
+                
+                # Add active market filters
+                query_params["active"] = True
+                query_params["closed"] = False
+                query_params["archived"] = False
+            
+            logger.debug(f"Requesting markets with params: {query_params}")
+            
+            # Try using the library's get_markets method first
+            try:
+                result = self.client.get_markets(**query_params)
+                logger.debug(f"Library get_markets() succeeded with params: {query_params}")
                 return result
+            except (TypeError, ValueError, AttributeError) as e:
+                logger.warning(
+                    f"Library get_markets() doesn't accept parameters: {e}. "
+                    f"Falling back to raw HTTP request."
+                )
+                
+                # FALLBACK: Use raw HTTP request to ensure parameters are passed
+                return self._get_markets_raw_http(query_params)
                 
         except Exception as e:
-            logger.error(f"Error fetching markets: {e}")
+            logger.error(f"Error fetching markets: {e}", exc_info=True)
             return []
+    
+    def _get_markets_raw_http(self, params: Dict) -> List[Dict]:
+        """
+        Make raw HTTP GET request to /markets endpoint with query parameters
+        This ensures parameters are actually sent in the URL
+        
+        Args:
+            params: Query parameters dictionary
+            
+        Returns:
+            List of market dictionaries or dict with pagination info
+        """
+        try:
+            import httpx
+            
+            # Try to access the underlying HTTP client from ClobClient
+            # py-clob-client typically uses httpx
+            http_client = None
+            
+            # Check various possible attributes where the HTTP client might be stored
+            if hasattr(self.client, 'session'):
+                http_client = self.client.session
+            elif hasattr(self.client, '_session'):
+                http_client = self.client._session
+            elif hasattr(self.client, 'client'):
+                http_client = self.client.client
+            elif hasattr(self.client, '_client'):
+                http_client = self.client._client
+            elif hasattr(self.client, 'http_client'):
+                http_client = self.client.http_client
+            
+            # If we found an httpx client, use it
+            if http_client and isinstance(http_client, httpx.Client):
+                # Build full URL
+                base_url = getattr(self.client, 'host', 'https://clob.polymarket.com')
+                url = f"{base_url}/markets"
+                
+                # Make request with params
+                logger.info(f"Making raw HTTP GET request: {url} with params: {params}")
+                response = http_client.get(url, params=params)
+                response.raise_for_status()
+                
+                result = response.json()
+                logger.info(f"✓ Raw HTTP request successful: {url}?{self._params_to_query(params)}")
+                return result
+            else:
+                # Try to create a new httpx client with authentication
+                logger.warning("Could not access existing HTTP client, creating new one")
+                # This won't have auth, so it's a last resort
+                with httpx.Client() as client:
+                    url = f"https://clob.polymarket.com/markets"
+                    response = client.get(url, params=params)
+                    response.raise_for_status()
+                    result = response.json()
+                    logger.info(f"✓ New HTTP client request successful with params: {params}")
+                    return result
+                    
+        except Exception as e:
+            logger.error(f"Error in raw HTTP request: {e}", exc_info=True)
+            # Final fallback: try library method without params (better than nothing)
+            try:
+                logger.warning("Attempting library method without params as last resort")
+                return self.client.get_markets()
+            except Exception as e2:
+                logger.error(f"Final fallback also failed: {e2}")
+                return []
+    
+    def _params_to_query(self, params: Dict) -> str:
+        """
+        Convert params dict to query string for logging
+        
+        Args:
+            params: Query parameters dictionary
+            
+        Returns:
+            Query string
+        """
+        from urllib.parse import urlencode
+        return urlencode(params)
     
     def get_usdc_balance(self) -> float:
         """
