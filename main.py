@@ -308,6 +308,10 @@ class TradingBot:
             # Ensure it doesn't go below 0.10 (safety limit)
             limit_price_YES = max(limit_price_YES, 0.10)
         
+        # CRITICAL: Final rounding to ensure strict 2-decimal precision
+        limit_price_YES = round(limit_price_YES, 2)
+        limit_price_NO = round(limit_price_NO, 2)
+        
         # Final verification: Ensure sum <= 0.99 (with 2-decimal precision)
         price_sum = round(limit_price_YES + limit_price_NO, 2)
         if price_sum > 0.99:
@@ -326,15 +330,16 @@ class TradingBot:
         
         return (limit_price_YES, limit_price_NO, expensive_side)
     
-    def _place_single_order(self, side: str, token_id: str, price: float) -> bool:
+    def _place_single_order(self, token_id: str, side: str, price: float, size: float) -> bool:
         """
         Place a single order for a specific side (internal helper)
         Respects order locking - only places if no active order exists
         
         Args:
-            side: "YES" or "NO"
             token_id: Token ID for the order
-            price: Limit price
+            side: "YES" or "NO"
+            price: Limit price (must be 2-decimal precision)
+            size: Order size in shares
             
         Returns:
             True if order placed, False otherwise
@@ -344,24 +349,24 @@ class TradingBot:
             logger.debug(f"Order lock active for {side} - skipping new order")
             return False
         
-        # Calculate order size
-        order_size_shares = self.calculate_order_size(price)
+        # CRITICAL: Ensure price is exactly 2 decimals
+        final_price = round(float(price), 2)
         
-        logger.info(f"Placing {side} order: {order_size_shares:.2f} shares at {price:.4f}")
+        logger.info(f"Placing {side} order: {size:.2f} shares at {final_price:.2f}")
         
         result = self.market_client.place_limit_order(
             token_id,
             "BUY",
-            price,
-            order_size_shares
+            final_price,
+            size
         )
         
         if result:
             order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
             
             # Update inventory and entry cost
-            self.inventory[side] += order_size_shares
-            self.entry_costs[side] = price
+            self.inventory[side] += size
+            self.entry_costs[side] = final_price
             
             # Track active order
             self.active_orders[side] = {
@@ -370,7 +375,7 @@ class TradingBot:
                 "token_id": token_id
             }
             
-            logger.info(f"✓ Order placed: {side} {order_size_shares:.2f} shares at {price:.4f} | Order ID: {order_id}")
+            logger.info(f"✓ Order placed: {side} {size:.2f} shares at {final_price:.2f} | Order ID: {order_id}")
             return True
         else:
             logger.error(f"✗ Order failed: {side}")
@@ -390,8 +395,8 @@ class TradingBot:
         Step 3: Always maintain "Shares Balance"
         
         Args:
-            limit_price_YES: Limit bid price for YES token (2-decimal precision)
-            limit_price_NO: Limit bid price for NO token (2-decimal precision)
+            target_bid_YES: Target bid price for YES token (2-decimal precision)
+            target_bid_NO: Target bid price for NO token (2-decimal precision)
             expensive_side: "YES" or "NO" (the higher-priced side)
             
         Returns:
@@ -401,17 +406,17 @@ class TradingBot:
         if expensive_side == "YES":
             first_side = "YES"
             first_token_id = self.yes_token_id
-            first_price = limit_price_YES
+            first_price = target_bid_YES
             second_side = "NO"
             second_token_id = self.no_token_id
-            second_price = limit_price_NO
+            second_price = target_bid_NO
         else:
             first_side = "NO"
             first_token_id = self.no_token_id
-            first_price = limit_price_NO
+            first_price = target_bid_NO
             second_side = "YES"
             second_token_id = self.yes_token_id
-            second_price = limit_price_YES
+            second_price = target_bid_YES
         
         # Check for active orders on this side (order locking)
         if self.has_active_order_for_side(first_side):
@@ -422,7 +427,7 @@ class TradingBot:
         first_order_size = self.calculate_order_size(first_price)
         logger.info(
             f"[MAKER] Priority Legging: Placing limit bid for {first_side} "
-            f"at {first_price:.4f} ({first_order_size:.2f} shares)"
+            f"at {first_price:.2f} ({first_order_size:.2f} shares)"
         )
         
         result1 = self._place_single_order(
@@ -448,7 +453,7 @@ class TradingBot:
             second_order_size = self.calculate_order_size(second_price)
             logger.info(
                 f"[MAKER] Priority Legging: Placing limit bid for {second_side} "
-                f"at {second_price:.4f} ({second_order_size:.2f} shares)"
+                f"at {second_price:.2f} ({second_order_size:.2f} shares)"
             )
             
             result2 = self._place_single_order(
@@ -783,6 +788,10 @@ class TradingBot:
     
     def execute_trading_cycle(self):
         """Execute one cycle of the Golden Rule strategy with all safety filters"""
+        # CRITICAL: Initialize variables at the top to prevent scope issues
+        limit_price_YES = 0.0
+        limit_price_NO = 0.0
+        
         try:
             # Sync order tracking with actual orders
             self.sync_order_tracking()

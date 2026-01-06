@@ -232,29 +232,30 @@ class MarketClient:
         """
         try:
             # CRITICAL: Polymarket ONLY accepts prices with 2 decimal places ($0.XX only)
-            # Round prices to 2 decimal places, sizes to 4 decimal places
-            rounded_price = round(float(price), 2)
+            # Force round the price to exactly 2 decimals
+            final_price = round(float(price), 2)
             rounded_size = round(float(size), 4)
             
             # Validate inputs
-            if rounded_price <= 0 or rounded_size <= 0:
-                logger.error(f"Invalid order parameters: price={rounded_price}, size={rounded_size}")
+            if final_price <= 0 or rounded_size <= 0:
+                logger.error(f"Invalid order parameters: price={final_price:.2f}, size={rounded_size:.4f}")
                 return None
             
-            # Create OrderArgs object
+            # Create OrderArgs object with strictly 2-decimal price
             order_args = OrderArgs(
                 token_id=str(token_id),
-                price=rounded_price,
+                price=final_price,
                 size=rounded_size,
                 side=side.upper()  # 'BUY' or 'SELL'
             )
             
             # Use create_and_post_order (signs and sends in one go)
-            logger.info(f"Placing {side} order: {rounded_size:.4f} shares at {rounded_price:.2f}")
+            # Format price as string with 2 decimals for logging
+            logger.info(f"Placing {side} order: {rounded_size:.4f} shares at {final_price:.2f}")
             response = self.client.create_and_post_order(order_args)
             
             if response:
-                logger.info(f"✓ Order placed successfully: {side} {rounded_size:.4f} shares at {rounded_price:.2f}")
+                logger.info(f"✓ Order placed successfully: {side} {rounded_size:.4f} shares at {final_price:.2f}")
                 return response
             else:
                 logger.error("Order placement returned None response")
