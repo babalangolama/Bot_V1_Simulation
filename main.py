@@ -550,12 +550,12 @@ class TradingBot:
         # CRITICAL: Check Weighted Average Golden Rule before placing order
         # This ensures the projected weighted average cost stays <= 0.99 (1% minimum profit)
         is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
-            if not is_valid:
-                logger.warning(
-                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost {projected_total_cost:.2f} > 0.99 "
-                    f"({side} @ {final_price:.2f}, {size:.2f} shares)"
-                )
-                return False
+        if not is_valid:
+            logger.warning(
+                f"[PROFIT-GUARD] Trade Blocked: Projected package cost {projected_total_cost:.2f} > 0.99 "
+                f"({side} @ {final_price:.2f}, {size:.2f} shares)"
+            )
+            return False
         
         logger.info(
             f"Placing {side} order: {size:.2f} shares at {final_price:.2f} "
@@ -865,8 +865,8 @@ class TradingBot:
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("YES", limit_price_YES, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost "
-                    f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
+                    f"[PROFIT-GUARD] Trade Blocked: Projected package cost {projected_total_cost:.2f} > 0.99 "
+                    f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares)"
                 )
                 return False
             
