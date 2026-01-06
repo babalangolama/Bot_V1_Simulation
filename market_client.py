@@ -332,14 +332,15 @@ class MarketClient:
         Get list of active markets from Polymarket
         
         Args:
-            **kwargs: Optional filters (e.g., closed, active_only, etc.)
+            **kwargs: Optional filters (e.g., closed, active_only, cursor, etc.)
             
         Returns:
-            List of market dictionaries
+            List of market dictionaries or dict with pagination info
         """
         try:
-            markets = self.client.get_markets(**kwargs)
-            return markets
+            result = self.client.get_markets(**kwargs)
+            # Return as-is - could be list or dict with pagination
+            return result
         except Exception as e:
             logger.error(f"Error fetching markets: {e}")
             return []
