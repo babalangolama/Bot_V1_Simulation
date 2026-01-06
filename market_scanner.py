@@ -277,7 +277,7 @@ class MarketScanner:
         valid_markets = []  # Store all valid markets found
         
         for i in range(32):
-            target_ts = start_ts + (i * 900)  # 0, 900, 1800, ... up to 8 hours
+            target_ts = base_ts + (i * 900)  # 0, 900, 1800, ... up to 8 hours
             predicted_slug = f"btc-updown-15m-{target_ts}"
             
             logger.debug(f"Checking interval {i+1}/32: {predicted_slug} (timestamp: {target_ts})")
