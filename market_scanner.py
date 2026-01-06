@@ -6,7 +6,8 @@ FIXED: Robust field checking, detailed logging, and comprehensive string matchin
 import logging
 import time
 from typing import Dict, List, Optional, Tuple
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from dateutil import parser as date_parser
 from market_client import MarketClient
 from config import MAX_SPREAD_USD, MIN_MINUTES_TO_EXPIRY
 
@@ -62,14 +63,14 @@ class MarketScanner:
                 logger.info(f"FIRST MARKET end_date_iso: {end_date}")
                 # Parse and check year
                 try:
-                    from dateutil import parser
-                    dt = parser.parse(str(end_date))
-                    year = dt.year
+                    parsed_date = date_parser.parse(str(end_date))
+                    year = parsed_date.year
                     if year < 2024:
                         logger.error(f"⚠️  WARNING: First market is from {year} (ARCHIVED)! API is returning old markets!")
                     else:
                         logger.info(f"✓ First market is from {year} (CURRENT)")
-                except:
+                except Exception as e:
+                    logger.debug(f"Could not parse end_date for year check: {e}")
                     pass
             else:
                 logger.warning("First market has no end_date_iso field")
@@ -191,20 +192,21 @@ class MarketScanner:
             if isinstance(value, (int, float)):
                 # Assume milliseconds if > 1e10, seconds otherwise
                 if value > 1e10:
-                    return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+                    dt_obj = datetime.fromtimestamp(value / 1000, tz=timezone.utc)
                 else:
-                    return datetime.fromtimestamp(value, tz=timezone.utc)
+                    dt_obj = datetime.fromtimestamp(value, tz=timezone.utc)
+                return dt_obj
             elif isinstance(value, str):
-                from dateutil import parser
-                dt = parser.parse(value)
+                # Use the imported date_parser instead of importing inside function
+                dt_obj = date_parser.parse(value)
                 # Ensure UTC timezone
-                if dt.tzinfo is None:
+                if dt_obj.tzinfo is None:
                     # If no timezone info, assume UTC
-                    dt = dt.replace(tzinfo=timezone.utc)
+                    dt_obj = dt_obj.replace(tzinfo=timezone.utc)
                 else:
                     # Convert to UTC if not already
-                    dt = dt.astimezone(timezone.utc)
-                return dt
+                    dt_obj = dt_obj.astimezone(timezone.utc)
+                return dt_obj
         except Exception as e:
             logger.debug(f"Could not parse datetime value {value}: {e}")
         
