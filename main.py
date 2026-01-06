@@ -827,6 +827,12 @@ class TradingBot:
                             
                             # Log inventory and pulse (show both sides of book)
                             imbalance = self.get_inventory_imbalance()
+                            
+                            # Calculate spreads for liquidity check
+                            yes_spread = best_ask_YES - best_bid_YES
+                            no_spread = best_ask_NO - best_bid_NO
+                            max_spread = max(yes_spread, no_spread)
+                            
                             logger.info(
                                 f"[Inventory] YES: {self.inventory['YES']:.2f} | NO: {self.inventory['NO']:.2f} | Imbalance: {imbalance:.2f}"
                             )
@@ -835,6 +841,14 @@ class TradingBot:
                                 f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
                                 f"Sum (Ask): {price_sum:.4f} | Status: {'Safe' if price_sum < 0.99 else 'Unsafe'}"
                             )
+                            
+                            # Low liquidity warning if spread is too wide
+                            if max_spread > 0.10:  # Spread > 10% indicates low liquidity
+                                logger.warning(
+                                    f"[Low Liquidity] Spread is too wide to trade | "
+                                    f"YES Spread: {yes_spread:.4f} | NO Spread: {no_spread:.4f} | "
+                                    f"Max Spread: {max_spread:.4f}"
+                                )
                         else:
                             logger.info("[Market Pulse] Waiting for liquidity...")
                         

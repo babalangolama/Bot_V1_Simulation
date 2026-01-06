@@ -102,9 +102,9 @@ class MarketClient:
         """
         Get the best bid and ask prices and sizes
         
-        Strict Parsing:
-        - Best_Bid: orderbook.bids[0].price (Highest buyer)
-        - Best_Ask: orderbook.asks[0].price (Lowest seller)
+        CRITICAL: Explicitly sort to find the "inner" book (actual trading zone)
+        - Bids: Sort by price DESCENDING (highest price first = best bid)
+        - Asks: Sort by price ASCENDING (lowest price first = best ask)
         
         Args:
             market_id: The market identifier
@@ -126,13 +126,23 @@ class MarketClient:
             if not bids or not asks:
                 return None
             
-            # Best bid is the highest price (first in sorted list)
-            # Best ask is the lowest price (first in sorted list)
-            best_bid = bids[0] if bids else None
-            best_ask = asks[0] if asks else None
+            # CRITICAL FIX: Explicitly sort to get the "inner" book
+            # Bids: Sort DESCENDING (highest price first = best bid)
+            # This ensures we get 0.55 instead of 0.01 (the edge of the book)
+            sorted_bids = sorted(bids, key=lambda x: float(x.price), reverse=True)
             
-            if not best_bid or not best_ask:
+            # Asks: Sort ASCENDING (lowest price first = best ask)
+            # This ensures we get 0.45 instead of 0.99 (the edge of the book)
+            sorted_asks = sorted(asks, key=lambda x: float(x.price))
+            
+            # Handle empty books after sorting
+            if not sorted_bids or not sorted_asks:
                 return None
+            
+            # Best bid is the highest price (first in sorted DESCENDING list)
+            best_bid = sorted_bids[0]
+            # Best ask is the lowest price (first in sorted ASCENDING list)
+            best_ask = sorted_asks[0]
             
             # OrderSummary objects have .price and .size attributes (not dictionary keys)
             best_bid_price = float(best_bid.price)
@@ -147,9 +157,10 @@ class MarketClient:
     
     def log_orderbook_depth(self, token_id: str, depth: int = 5) -> None:
         """
-        Detailed audit log: Print top N Bids and top N Asks for a token
+        Detailed audit log: Print top N Bids and top N Asks for a token (sorted correctly)
         
         Format: [BOOK-DEBUG] Token {id} | Bids: [p1:s1, p2:s2...] | Asks: [p1:s1, p2:s2...]
+        Also shows: [BOOK-INNER] Best Bid: {price} | Best Ask: {price} | Spread: {spread}
         
         Args:
             token_id: Token identifier
@@ -164,23 +175,38 @@ class MarketClient:
             bids = orderbook.bids if orderbook.bids else []
             asks = orderbook.asks if orderbook.asks else []
             
-            # Format top N bids
+            # CRITICAL: Sort bids DESCENDING and asks ASCENDING to show inner book
+            sorted_bids = sorted(bids, key=lambda x: float(x.price), reverse=True)
+            sorted_asks = sorted(asks, key=lambda x: float(x.price))
+            
+            # Format top N bids (highest prices first)
             bid_strs = []
-            for i, bid in enumerate(bids[:depth]):
+            for i, bid in enumerate(sorted_bids[:depth]):
                 price = float(bid.price)
                 size = float(bid.size)
                 bid_strs.append(f"{price:.4f}:{size:.2f}")
             bids_str = f"[{', '.join(bid_strs)}]" if bid_strs else "[]"
             
-            # Format top N asks
+            # Format top N asks (lowest prices first)
             ask_strs = []
-            for i, ask in enumerate(asks[:depth]):
+            for i, ask in enumerate(sorted_asks[:depth]):
                 price = float(ask.price)
                 size = float(ask.size)
                 ask_strs.append(f"{price:.4f}:{size:.2f}")
             asks_str = f"[{', '.join(ask_strs)}]" if ask_strs else "[]"
             
             logger.info(f"[BOOK-DEBUG] Token {token_id} | Bids: {bids_str} | Asks: {asks_str}")
+            
+            # Show inner book (best bid/ask and spread)
+            if sorted_bids and sorted_asks:
+                best_bid_price = float(sorted_bids[0].price)
+                best_ask_price = float(sorted_asks[0].price)
+                spread = best_ask_price - best_bid_price
+                logger.info(
+                    f"[BOOK-INNER] Token {token_id} | "
+                    f"Best Bid: {best_bid_price:.4f} | Best Ask: {best_ask_price:.4f} | "
+                    f"Spread: {spread:.4f}"
+                )
             
         except Exception as e:
             logger.error(f"Error logging orderbook depth for {token_id}: {e}", exc_info=True)
