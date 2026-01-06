@@ -487,11 +487,12 @@ class MarketClient:
         """
         Fetch ACTIVE markets from Gamma API (gamma-api.polymarket.com)
         This is the correct API for market discovery (CLOB API doesn't support filtering)
-        Supports server-side search to filter markets by query string
+        Uses tag-based filtering (tag_slug) to filter by category server-side
         
         Args:
             max_markets: Maximum number of markets to fetch (default: 1000)
-            search_query: Optional search query string (e.g., "BTC", "Bitcoin") for server-side filtering
+            tag_slug: Optional tag slug (e.g., "bitcoin") for server-side category filtering
+                     This physically prevents non-matching markets from being returned
             
         Returns:
             List of market dictionaries from Gamma API
