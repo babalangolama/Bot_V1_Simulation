@@ -256,62 +256,78 @@ class MarketScanner:
         """
         logger.info("=" * 80)
         logger.info("PREDICTIVE SLUG METHOD: Direct market fetch by slug pattern")
+        logger.info("Searching up to 8 hours ahead (ET time alignment)")
         logger.info("=" * 80)
         
         # Step 1: Get STRICT UTC time
         now_utc = self.get_utc_now()
         current_unix_utc = int(now_utc.timestamp())
         
-        # Step 2: Calculate start timestamp (current 15-minute interval start)
+        # Step 2: Calculate base timestamp (current 15-minute interval start)
         # Math: (current_unix_utc // 900) * 900
-        start_ts = (current_unix_utc // 900) * 900
+        base_ts = (current_unix_utc // 900) * 900
         
         logger.info(f"Current UTC time: {now_utc.isoformat()}")
         logger.info(f"Current Unix UTC: {current_unix_utc}")
-        logger.info(f"Start timestamp (15m interval): {start_ts}")
+        logger.info(f"Base timestamp (15m interval): {base_ts}")
         
-        # Step 3: Loop through next 5 intervals to find live market
-        # This ensures we don't lock onto zombie markets
-        for i in range(5):
-            target_timestamp = start_ts + (i * 900)  # 0, 900, 1800, 2700, 3600 seconds
-            predicted_slug = f"btc-updown-15m-{target_timestamp}"
+        # Step 3: Loop through next 32 intervals (8 hours = 32 * 15 minutes)
+        # This accounts for ET time alignment (markets scheduled in ET, not UTC)
+        # Example: UTC 15:11 might need to find market at 19:00 UTC (4-hour ET offset)
+        valid_markets = []  # Store all valid markets found
+        
+        for i in range(32):
+            target_ts = start_ts + (i * 900)  # 0, 900, 1800, ... up to 8 hours
+            predicted_slug = f"btc-updown-15m-{target_ts}"
             
-            logger.info(f"Checking interval {i+1}/5: {predicted_slug} (timestamp: {target_timestamp})")
+            logger.debug(f"Checking interval {i+1}/32: {predicted_slug} (timestamp: {target_ts})")
             
             # Step 4: Fetch event by slug
             market = self._fetch_event_by_slug(predicted_slug)
             
             if market:
-                # Step 5: The Filter - Only accept if time_remaining > 0 AND < 20 minutes
+                # Step 5: The Filter - Only accept if 2 < time_remaining < 480 minutes
                 time_remaining = market.get('time_remaining')
                 
                 if time_remaining is None:
-                    logger.warning(f"  Market found but time_remaining is None - skipping")
+                    logger.debug(f"  Market found but time_remaining is None - skipping")
                     continue
                 
-                if time_remaining <= 0:
-                    logger.warning(f"  Market found but expired (time_remaining: {time_remaining:.1f} mins) - skipping zombie")
+                if time_remaining <= 2.0:
+                    logger.debug(f"  Market found but too close to expiry (time_remaining: {time_remaining:.1f} mins <= 2) - skipping")
                     continue
                 
-                if time_remaining >= 20.0:
-                    logger.warning(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins >= 20) - skipping")
+                if time_remaining >= 480.0:
+                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins >= 480) - skipping")
                     continue
                 
-                # Valid market found!
-                logger.info("=" * 80)
-                logger.info(f"✓✓✓ TARGET LOCKED! ✓✓✓")
-                logger.info(f"  Market ID: {market['id']}")
-                logger.info(f"  Slug: {market['slug']}")
-                logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
-                logger.info(f"  End Time: {market.get('end_time', 'N/A')}")
-                logger.info("=" * 80)
-                self.last_scan_time = self.get_utc_now()
-                return market
-            else:
-                logger.debug(f"  Event not found for slug: {predicted_slug}")
+                # Valid market found - store it
+                valid_markets.append((time_remaining, market))
+                logger.info(
+                    f"  ✓ Valid market found: {market['slug']} | "
+                    f"Ends at: {market.get('end_time', 'N/A')} UTC | "
+                    f"Remaining: {time_remaining:.1f} mins"
+                )
         
-        # Step 6: Fallback to limited search only if all slugs fail
-        logger.warning("All predicted slugs failed or filtered out - falling back to limited search")
+        # Step 6: If multiple markets found, pick the one with SMALLEST time_remaining > 2
+        if valid_markets:
+            # Sort by time_remaining (ascending) - smallest first
+            valid_markets.sort(key=lambda x: x[0])
+            time_remaining, best_market = valid_markets[0]
+            
+            logger.info("=" * 80)
+            logger.info(f"✓✓✓ TARGET LOCKED! ✓✓✓")
+            logger.info(f"  Market ID: {best_market['id']}")
+            logger.info(f"  Slug: {best_market['slug']}")
+            logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
+            logger.info(f"  End Time: {best_market.get('end_time', 'N/A')}")
+            logger.info(f"  Found {len(valid_markets)} valid markets, selected closest one")
+            logger.info("=" * 80)
+            self.last_scan_time = self.get_utc_now()
+            return best_market
+        
+        # Step 7: Fallback to limited search only if all slugs fail
+        logger.warning("No valid markets found in 32 intervals - falling back to limited search")
         return self._fallback_limited_search()
     
     def _fetch_event_by_slug(self, slug: str) -> Optional[Dict]:
@@ -382,7 +398,9 @@ class MarketScanner:
             market_id = target_market.get("id") or target_market.get("market_id") or target_market.get("conditionId")
             condition_id = target_market.get("conditionId") or target_market.get("condition_id") or market_id
             
-            # Extract endDateISO
+            # CRITICAL FIX: Extract endDateISO from the MARKET object, NOT the event
+            # The event's endDateISO might be different (causing -911 minute errors)
+            # DO NOT use event_data.get("endDateISO") - use target_market.get("endDateISO")
             end_date_iso = (
                 target_market.get("endDateISO") or 
                 target_market.get("endDateIso") or 
@@ -395,20 +413,24 @@ class MarketScanner:
                 logger.warning(f"Market missing endDateISO: {slug}")
                 return None
             
-            # Parse end time
+            # Parse end time (UTC)
             end_time = self._parse_datetime(end_date_iso)
             if not end_time:
                 logger.warning(f"Could not parse endDateISO: {end_date_iso}")
                 return None
             
-            # Calculate time remaining (in minutes)
+            # Calculate time remaining
             time_remaining = self._calculate_time_remaining(end_time)
             if time_remaining is None:
                 logger.warning(f"Could not calculate time remaining")
                 return None
             
-            # Log time remaining for debugging
-            logger.debug(f"  Market time_remaining: {time_remaining:.1f} minutes")
+            # Log clearly: "Checking Market: {slug} | Ends at: {market_end_time} UTC | Remaining: {time_remaining} mins"
+            logger.info(
+                f"Checking Market: {slug} | "
+                f"Ends at: {end_time.isoformat()} UTC | "
+                f"Remaining: {time_remaining:.1f} mins"
+            )
             
             # Extract clobTokenIds (can be JSON string or list)
             clob_token_ids = target_market.get("clobTokenIds") or target_market.get("clob_token_ids")
