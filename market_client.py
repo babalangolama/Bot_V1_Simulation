@@ -37,20 +37,39 @@ class MarketClient:
             )
             
             # Set API credentials for L2 authentication
-            # If API credentials are provided, use them directly
-            # Otherwise, derive from private key
+            # py-clob-client expects credentials to be set via set_api_creds method
+            # The method accepts a dictionary with api_key, api_secret, and api_passphrase
             if POLYMARKET_API_KEY and POLYMARKET_SECRET and POLYMARKET_PASSPHRASE:
-                # Create API credentials object manually
-                api_creds = {
-                    "api_key": POLYMARKET_API_KEY,
-                    "api_secret": POLYMARKET_SECRET,
-                    "api_passphrase": POLYMARKET_PASSPHRASE
-                }
-                self.client.set_api_creds(api_creds)
+                # Set API credentials directly from environment variables
+                # Ensure we're passing the correct format expected by the library
+                try:
+                    # Try setting credentials as dictionary first
+                    api_creds_dict = {
+                        "api_key": POLYMARKET_API_KEY,
+                        "api_secret": POLYMARKET_SECRET,
+                        "api_passphrase": POLYMARKET_PASSPHRASE
+                    }
+                    self.client.set_api_creds(api_creds_dict)
+                    logger.info("API credentials set from environment variables")
+                except Exception as e:
+                    logger.warning(f"Could not set API credentials as dict: {e}")
+                    # Fallback: Try deriving from private key
+                    try:
+                        api_creds = self.client.create_or_derive_api_creds()
+                        self.client.set_api_creds(api_creds)
+                        logger.info("API credentials derived from private key")
+                    except Exception as e2:
+                        logger.error(f"Could not derive API credentials: {e2}")
+                        raise
             else:
                 # Derive API credentials from private key
-                api_creds = self.client.create_or_derive_api_creds()
-                self.client.set_api_creds(api_creds)
+                try:
+                    api_creds = self.client.create_or_derive_api_creds()
+                    self.client.set_api_creds(api_creds)
+                    logger.info("API credentials derived from private key")
+                except Exception as e:
+                    logger.error(f"Could not derive API credentials: {e}")
+                    raise
             
             # Initialize Web3 for balance checking
             self.w3 = Web3(Web3.HTTPProvider(POLYGON_RPC_URL))

@@ -335,10 +335,20 @@ class TradingBot:
                     return
                 # Continue to execute strategy after finding market
             
+            # Check market time remaining - RE-SCAN if negative (zombie market)
+            time_remaining_seconds = self.get_time_remaining_seconds()
+            if time_remaining_seconds is not None and time_remaining_seconds < 0:
+                logger.warning(f"⚠️  Market has negative time remaining ({time_remaining_seconds:.1f} seconds) - RE-SCANNING for new market")
+                if not self.find_and_setup_market():
+                    logger.error("Could not find new market - waiting 30 seconds...")
+                    time.sleep(30)
+                    return
+                # Re-check time after re-scanning
+                time_remaining_seconds = self.get_time_remaining_seconds()
+            
             # Check if we should stop trading (60 seconds before end)
-            if self.should_stop_trading():
-                time_remaining = self.get_time_remaining_seconds()
-                logger.warning(f"Market ending in {time_remaining:.1f} seconds - stopping new orders")
+            if time_remaining_seconds is not None and time_remaining_seconds <= 60.0:
+                logger.warning(f"Market ending in {time_remaining_seconds:.1f} seconds - stopping new orders")
                 return
             
             # Step A: Market Pulse - Get best bids for both sides
@@ -400,11 +410,25 @@ class TradingBot:
                     # Execute trading cycle
                     self.execute_trading_cycle()
                     
-                    # Log current inventory
-                    logger.info(
-                        f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
-                        f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
-                    )
+                    # Log current inventory and Golden Rule status
+                    prices = self.get_market_prices()
+                    if prices:
+                        best_bid_YES, best_bid_NO = prices
+                        limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+                        price_sum = limit_price_YES + limit_price_NO
+                        safe_to_trade = price_sum <= 1.00
+                        
+                        logger.info(
+                            f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
+                            f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f} | "
+                            f"[YES: {limit_price_YES:.2f} | NO: {limit_price_NO:.2f} | Sum: {price_sum:.2f}] "
+                            f"{'✅ Safe to Trade' if safe_to_trade else '❌ Sum > 1.00'}"
+                        )
+                    else:
+                        logger.info(
+                            f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
+                            f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
+                        )
                     
                 except KeyboardInterrupt:
                     logger.info("Received interrupt signal - shutting down...")
