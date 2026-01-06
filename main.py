@@ -275,9 +275,12 @@ class TradingBot:
             )
             
             if result:
+                # Extract order ID from response
+                order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
+                
                 self.inventory["NO"] += order_size_shares
                 self.entry_costs["NO"] = limit_price_NO
-                logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f}")
+                logger.info(f"✓ Rebalancing order placed: NO {order_size_shares:.2f} shares at {limit_price_NO:.4f} | Order ID: {order_id}")
                 return True
             else:
                 logger.error("✗ Rebalancing order failed")
@@ -317,9 +320,12 @@ class TradingBot:
             )
             
             if result:
+                # Extract order ID from response
+                order_id = result.get("order_id") or result.get("id") or result.get("orderId") or "Unknown"
+                
                 self.inventory["YES"] += order_size_shares
                 self.entry_costs["YES"] = limit_price_YES
-                logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f}")
+                logger.info(f"✓ Rebalancing order placed: YES {order_size_shares:.2f} shares at {limit_price_YES:.4f} | Order ID: {order_id}")
                 return True
             else:
                 logger.error("✗ Rebalancing order failed")
