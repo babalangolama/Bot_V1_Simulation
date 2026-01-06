@@ -220,14 +220,14 @@ class TradingBot:
     
     def check_golden_rule(self, price_YES: float, price_NO: float) -> bool:
         """
-        Hard stop: Verify Price_YES + Price_NO < 1.00
+        Hard stop: Verify Price_YES + Price_NO <= 0.99 (1% minimum profit)
         
         Returns:
-            True if safe to trade, False otherwise
+            True if sum <= 0.99, False otherwise
         """
-        price_sum = price_YES + price_NO
-        if price_sum >= 1.00:
-            logger.warning(f"Golden Rule violation: Sum {price_sum:.4f} >= 1.00")
+        price_sum = round(price_YES + price_NO, 2)
+        if price_sum > 0.99:
+            logger.warning(f"Golden Rule violation: Sum {price_sum:.2f} > 0.99 (Target: 0.99 for 1% profit)")
             return False
         return True
     
@@ -476,13 +476,21 @@ class TradingBot:
         limit_price_YES = round(limit_price_YES, 2)
         limit_price_NO = round(limit_price_NO, 2)
         
-        # Final verification: Ensure sum <= 0.99 (with 2-decimal precision)
+        # CRITICAL: Final verification - Ensure sum is EXACTLY 0.99 or less (with strict 2-decimal precision)
+        # This guarantees at least 1% profit margin
         price_sum = round(limit_price_YES + limit_price_NO, 2)
         if price_sum > 0.99:
             logger.warning(
-                f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}"
+                f"[MAKER] Price sum exceeds profit target: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f} > 0.99"
             )
             return None
+        
+        # Additional safety: If sum is less than 0.99, we have extra profit margin (good!)
+        if price_sum < 0.99:
+            logger.debug(
+                f"[MAKER] Price sum below target: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f} < 0.99 "
+                f"(Extra profit margin: {0.99 - price_sum:.2f})"
+            )
         
         # Verify prices are within valid range (0.10 - 0.90)
         if limit_price_YES < 0.10 or limit_price_YES > 0.90:
@@ -517,14 +525,15 @@ class TradingBot:
         # CRITICAL: Ensure price is exactly 2 decimals
         final_price = round(float(price), 2)
         
-        # CRITICAL: Check Weighted Average Golden Rule before placing order
-        is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
-        if not is_valid:
-            logger.warning(
-                f"[SAFEGUARD] Trade blocked: Weighted average would exceed 0.99 "
-                f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
-            )
-            return False
+            # CRITICAL: Check Weighted Average Golden Rule before placing order
+            # This ensures the projected weighted average cost stays <= 0.99 (1% minimum profit)
+            is_valid, projected_total_cost = self.check_weighted_average_golden_rule(side, final_price, size)
+            if not is_valid:
+                logger.warning(
+                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
+                    f"({side} @ {final_price:.2f}, {size:.2f} shares, projected cost: {projected_total_cost:.2f})"
+                )
+                return False
         
         logger.info(
             f"Placing {side} order: {size:.2f} shares at {final_price:.2f} "
@@ -622,11 +631,11 @@ class TradingBot:
         Returns:
             True if at least one order placed, False otherwise
         """
-        # For initial entry, check if sum of prices is <= 0.99
+        # For initial entry, check if sum of prices is <= 0.99 (1% minimum profit)
         price_sum = round(target_bid_YES + target_bid_NO, 2)
         if price_sum > 0.99:
             logger.warning(
-                f"[SAFEGUARD] Initial entry blocked: Price sum {price_sum:.2f} > 0.99 "
+                f"[PROFIT-GUARD] Initial entry blocked: Price sum {price_sum:.2f} > 0.99 (Target: 0.99 for 1% profit) "
                 f"(YES: {target_bid_YES:.2f} + NO: {target_bid_NO:.2f})"
             )
             return False
@@ -771,11 +780,11 @@ class TradingBot:
             
             # CRITICAL: Check Weighted Average Golden Rule before placing order
             # Projected_Avg_NO = ((Current_NO * Avg_Cost_NO) + (New_Qty * New_Price_NO)) / (Current_NO + New_Qty)
-            # Rule: Projected_Avg_NO + Current_Avg_YES <= 0.99
+            # Rule: Projected_Avg_NO + Current_Avg_YES <= 0.99 (1% minimum profit)
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("NO", limit_price_NO, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[SAFEGUARD] Rebalance blocked: Average set cost would exceed 0.99 "
+                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
                     f"(NO @ {limit_price_NO:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
                 )
                 return False
@@ -830,11 +839,11 @@ class TradingBot:
             
             # CRITICAL: Check Weighted Average Golden Rule before placing order
             # Projected_Avg_YES = ((Current_YES * Avg_Cost_YES) + (New_Qty * New_Price_YES)) / (Current_YES + New_Qty)
-            # Rule: Projected_Avg_YES + Current_Avg_NO <= 0.99
+            # Rule: Projected_Avg_YES + Current_Avg_NO <= 0.99 (1% minimum profit)
             is_valid, projected_total_cost = self.check_weighted_average_golden_rule("YES", limit_price_YES, order_size_shares)
             if not is_valid:
                 logger.warning(
-                    f"[SAFEGUARD] Rebalance blocked: Average set cost would exceed 0.99 "
+                    f"[PROFIT-GUARD] Trade skipped: Opportunity too thin (Projected sum > 0.99) "
                     f"(YES @ {limit_price_YES:.2f}, {order_size_shares:.2f} shares, projected cost: {projected_total_cost:.2f})"
                 )
                 return False
@@ -1227,10 +1236,12 @@ class TradingBot:
                 f"[MAKER] Precision Targets: YES @ {limit_price_YES:.2f} | NO @ {limit_price_NO:.2f} | "
                 f"Sum: {price_sum:.2f} | Expensive Side: {expensive_side}"
             )
+            # Pulse log with profit target status
+            pulse_status = "PROFITABLE" if price_sum <= 0.99 else "THIN/UNSAFE"
             logger.info(
-                f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
-                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f} | "
-                f"Spread: YES={yes_spread:.4f} NO={no_spread:.4f}"
+                f"[PULSE] Sum: {price_sum:.2f} | Target: 0.99 | Status: {pulse_status} | "
+                f"YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
+                f"NO Bid: {best_bid_NO:.4f} Ask: {best_ask_NO:.4f}"
             )
             
             # Low liquidity warning if spread is too wide
@@ -1275,7 +1286,7 @@ class TradingBot:
                     else:
                         logger.info(
                             f"[MAKER] Inventory empty. Waiting for Golden Rule opportunity "
-                            f"(Current Sum: {price_sum:.2f} >= 1.00)..."
+                            f"(Current Sum: {price_sum:.2f} > 0.99, Target: 0.99 for 1% profit)..."
                         )
                 else:
                     logger.info("[MAKER] Active Order: Waiting for existing orders to fill or expire...")
