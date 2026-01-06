@@ -263,13 +263,18 @@ class TradingBot:
         best_ask_NO: float
     ) -> Optional[Tuple[float, float, str]]:
         """
-        Calculate target bid prices for Maker strategy (Priority Legging)
+        Calculate target bid prices for Maker strategy with STRICT 2-decimal precision
         
-        Maker Strategy: Place Limit Bids to force-capture Golden Rule profit
-        - Find the "Expensive Side" (higher Best Ask)
-        - Target_Price_High = Best_Ask_High_Side - 0.01 (or Best_Bid_High_Side + 0.0001)
-        - Target_Price_Low = 0.99 - Target_Price_High
-        - Goal: Total_Cost = 0.99 (1% profit margin)
+        Polymarket ONLY accepts prices with 2 decimal places ($0.XX only)
+        
+        Calculation Logic:
+        - expensive_side = "YES" if best_ask_YES >= best_ask_NO else "NO"
+        - If Expensive is YES:
+          - limit_price_YES = round(best_ask_YES - 0.01, 2)
+          - limit_price_NO = round(0.99 - limit_price_YES, 2)
+        - Else (Expensive is NO):
+          - limit_price_NO = round(best_ask_NO - 0.01, 2)
+          - limit_price_YES = round(0.99 - limit_price_NO, 2)
         
         Args:
             best_bid_YES: Best bid price for YES token (highest buyer)
@@ -278,51 +283,48 @@ class TradingBot:
             best_ask_NO: Best ask price for NO token (lowest seller)
             
         Returns:
-            Tuple of (target_bid_YES, target_bid_NO, expensive_side) or None if invalid
+            Tuple of (limit_price_YES, limit_price_NO, expensive_side) or None if invalid
         """
         # Determine the "Expensive Side" (higher Best Ask)
-        if best_ask_YES >= best_ask_NO:
-            expensive_side = "YES"
-            expensive_ask = best_ask_YES
-            expensive_bid = best_bid_YES
-            cheap_ask = best_ask_NO
-            cheap_bid = best_bid_NO
+        expensive_side = "YES" if best_ask_YES >= best_ask_NO else "NO"
+        
+        # Calculate with STRICT 2-decimal precision
+        if expensive_side == "YES":
+            # Expensive is YES: round(best_ask_YES - 0.01, 2)
+            limit_price_YES = round(best_ask_YES - 0.01, 2)
+            # Ensure it doesn't exceed 0.90 (safety limit)
+            limit_price_YES = min(limit_price_YES, 0.90)
+            # Calculate NO price: round(0.99 - limit_price_YES, 2)
+            limit_price_NO = round(0.99 - limit_price_YES, 2)
+            # Ensure it doesn't go below 0.10 (safety limit)
+            limit_price_NO = max(limit_price_NO, 0.10)
         else:
-            expensive_side = "NO"
-            expensive_ask = best_ask_NO
-            expensive_bid = best_bid_NO
-            cheap_ask = best_ask_YES
-            cheap_bid = best_bid_YES
+            # Expensive is NO: round(best_ask_NO - 0.01, 2)
+            limit_price_NO = round(best_ask_NO - 0.01, 2)
+            # Ensure it doesn't exceed 0.90 (safety limit)
+            limit_price_NO = min(limit_price_NO, 0.90)
+            # Calculate YES price: round(0.99 - limit_price_NO, 2)
+            limit_price_YES = round(0.99 - limit_price_NO, 2)
+            # Ensure it doesn't go below 0.10 (safety limit)
+            limit_price_YES = max(limit_price_YES, 0.10)
         
-        # Calculate Target_Price_High (for expensive side)
-        # Strategy: Best_Ask_High_Side - 0.01 OR Best_Bid_High_Side + 0.0001 (whichever is higher)
-        target_high_via_ask = expensive_ask - 0.01
-        target_high_via_bid = expensive_bid + 0.0001
-        target_price_high = max(target_high_via_ask, target_high_via_bid)
-        
-        # Ensure target doesn't exceed 0.90 (safety limit)
-        target_price_high = min(target_price_high, 0.90)
-        
-        # Calculate Target_Price_Low (for cheap side)
-        target_price_low = 0.99 - target_price_high
-        
-        # Ensure target doesn't go below 0.10 (safety limit)
-        target_price_low = max(target_price_low, 0.10)
-        
-        # Verify the sum is exactly 0.99
-        if abs((target_price_high + target_price_low) - 0.99) > 0.001:
-            logger.warning(f"Target price calculation error: {target_price_high:.4f} + {target_price_low:.4f} != 0.99")
+        # Final verification: Ensure sum <= 0.99 (with 2-decimal precision)
+        price_sum = round(limit_price_YES + limit_price_NO, 2)
+        if price_sum > 0.99:
+            logger.warning(
+                f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}"
+            )
             return None
         
-        # Map back to YES/NO
-        if expensive_side == "YES":
-            target_bid_YES = target_price_high
-            target_bid_NO = target_price_low
-        else:
-            target_bid_YES = target_price_low
-            target_bid_NO = target_price_high
+        # Verify prices are within valid range (0.10 - 0.90)
+        if limit_price_YES < 0.10 or limit_price_YES > 0.90:
+            logger.warning(f"[MAKER] YES price out of range: {limit_price_YES:.2f}")
+            return None
+        if limit_price_NO < 0.10 or limit_price_NO > 0.90:
+            logger.warning(f"[MAKER] NO price out of range: {limit_price_NO:.2f}")
+            return None
         
-        return (target_bid_YES, target_bid_NO, expensive_side)
+        return (limit_price_YES, limit_price_NO, expensive_side)
     
     def _place_single_order(self, side: str, token_id: str, price: float) -> bool:
         """
@@ -388,8 +390,8 @@ class TradingBot:
         Step 3: Always maintain "Shares Balance"
         
         Args:
-            target_bid_YES: Target bid price for YES token
-            target_bid_NO: Target bid price for NO token
+            limit_price_YES: Limit bid price for YES token (2-decimal precision)
+            limit_price_NO: Limit bid price for NO token (2-decimal precision)
             expensive_side: "YES" or "NO" (the higher-priced side)
             
         Returns:
@@ -399,17 +401,17 @@ class TradingBot:
         if expensive_side == "YES":
             first_side = "YES"
             first_token_id = self.yes_token_id
-            first_price = target_bid_YES
+            first_price = limit_price_YES
             second_side = "NO"
             second_token_id = self.no_token_id
-            second_price = target_bid_NO
+            second_price = limit_price_NO
         else:
             first_side = "NO"
             first_token_id = self.no_token_id
-            first_price = target_bid_NO
+            first_price = limit_price_NO
             second_side = "YES"
             second_token_id = self.yes_token_id
-            second_price = target_bid_YES
+            second_price = limit_price_YES
         
         # Check for active orders on this side (order locking)
         if self.has_active_order_for_side(first_side):
@@ -433,8 +435,8 @@ class TradingBot:
         success = False
         if result1:
             logger.info(
-                f"[MAKER] Target Locked: {first_side} @ {first_price:.4f} | "
-                f"Next: {second_side} @ {second_price:.4f} | Sum: 0.99"
+                f"[MAKER] Target Locked: {first_side} @ {first_price:.2f} | "
+                f"Next: {second_side} @ {second_price:.2f} | Sum: {round(first_price + second_price, 2):.2f}"
             )
             success = True
         
@@ -458,8 +460,8 @@ class TradingBot:
             
             if result2:
                 logger.info(
-                    f"[MAKER] Target Locked: {first_side} @ {first_price:.4f} | "
-                    f"{second_side} @ {second_price:.4f} | Sum: 0.99"
+                    f"[MAKER] Target Locked: {first_side} @ {first_price:.2f} | "
+                    f"{second_side} @ {second_price:.2f} | Sum: {round(first_price + second_price, 2):.2f}"
                 )
                 success = True
         
@@ -467,8 +469,8 @@ class TradingBot:
     
     def place_rebalancing_order(
         self, 
-        target_bid_YES: float, 
-        target_bid_NO: float,
+        limit_price_YES: float, 
+        limit_price_NO: float,
         best_bid_YES: float,
         best_ask_YES: float,
         best_bid_NO: float,
@@ -482,8 +484,8 @@ class TradingBot:
         to ensure final set cost is < 1.00
         
         Args:
-            target_bid_YES: Target bid price for YES token
-            target_bid_NO: Target bid price for NO token
+            limit_price_YES: Limit bid price for YES token (2-decimal precision)
+            limit_price_NO: Limit bid price for NO token (2-decimal precision)
             best_bid_YES: Best bid price for YES token
             best_ask_YES: Best ask price for YES token
             best_bid_NO: Best bid price for NO token
@@ -503,23 +505,25 @@ class TradingBot:
         # Determine which side needs rebalancing
         if yes_shares > no_shares + MAX_IMBALANCE_SHARES:
             # We have too many YES - need to buy NO to balance
-            # Calculate max price for NO using actual entry cost of YES
+            # Calculate max price for NO using actual entry cost of YES (with 2-decimal precision)
             if yes_entry_cost > 0:
-                max_price_NO = 0.99 - yes_entry_cost
+                max_price_NO = round(0.99 - yes_entry_cost, 2)
             else:
-                # No YES entry cost yet, use target bid
-                max_price_NO = target_bid_NO
+                # No YES entry cost yet, use limit price
+                max_price_NO = limit_price_NO
             
-            # Use the lower of target bid or max price (safety)
-            limit_price_NO = min(target_bid_NO, max_price_NO)
+            # Use the lower of limit price or max price (safety), rounded to 2 decimals
+            limit_price_NO = round(min(limit_price_NO, max_price_NO), 2)
             
-            # Safety check: Never buy if sum exceeds 1.00
-            if yes_entry_cost > 0 and yes_entry_cost + limit_price_NO >= 1.00:
-                logger.warning(
-                    f"[INVENTORY] Rebalancing blocked: YES cost {yes_entry_cost:.4f} + "
-                    f"NO price {limit_price_NO:.4f} >= 1.00"
-                )
-                return False
+            # Safety check: Never buy if sum exceeds 1.00 (with 2-decimal precision)
+            if yes_entry_cost > 0:
+                total_cost = round(yes_entry_cost + limit_price_NO, 2)
+                if total_cost >= 1.00:
+                    logger.warning(
+                        f"[INVENTORY] Rebalancing blocked: YES cost {yes_entry_cost:.2f} + "
+                        f"NO price {limit_price_NO:.2f} = {total_cost:.2f} >= 1.00"
+                    )
+                    return False
             
             # Calculate order size to bring closer to balance
             target_shares = yes_shares  # Aim to match YES shares
@@ -533,8 +537,8 @@ class TradingBot:
             
             logger.info(
                 f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of NO | "
-                f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs {no_shares:.2f} NO | "
-                f"Buying NO at {limit_price_NO:.4f} ({order_size_shares:.2f} shares)"
+                f"Current: {yes_shares:.2f} YES @ {yes_entry_cost:.2f} vs {no_shares:.2f} NO | "
+                f"Buying NO at {limit_price_NO:.2f} ({order_size_shares:.2f} shares)"
             )
             
             result = self._place_single_order(
@@ -545,33 +549,36 @@ class TradingBot:
             )
             
             if result:
+                total_cost = round(yes_entry_cost + limit_price_NO, 2)
                 logger.info(
-                    f"[INVENTORY] Rebalancing: {yes_shares:.2f} YES @ {yes_entry_cost:.4f} vs "
-                    f"{no_shares + order_size_shares:.2f} NO @ {limit_price_NO:.4f} | "
-                    f"Total Cost: {yes_entry_cost + limit_price_NO:.4f}"
+                    f"[INVENTORY] Rebalancing: {yes_shares:.2f} YES @ {yes_entry_cost:.2f} vs "
+                    f"{no_shares + order_size_shares:.2f} NO @ {limit_price_NO:.2f} | "
+                    f"Total Cost: {total_cost:.2f}"
                 )
                 return True
             return False
             
         elif no_shares > yes_shares + MAX_IMBALANCE_SHARES:
             # We have too many NO - need to buy YES to balance
-            # Calculate max price for YES using actual entry cost of NO
+            # Calculate max price for YES using actual entry cost of NO (with 2-decimal precision)
             if no_entry_cost > 0:
-                max_price_YES = 0.99 - no_entry_cost
+                max_price_YES = round(0.99 - no_entry_cost, 2)
             else:
-                # No NO entry cost yet, use target bid
-                max_price_YES = target_bid_YES
+                # No NO entry cost yet, use limit price
+                max_price_YES = limit_price_YES
             
-            # Use the lower of target bid or max price (safety)
-            limit_price_YES = min(target_bid_YES, max_price_YES)
+            # Use the lower of limit price or max price (safety), rounded to 2 decimals
+            limit_price_YES = round(min(limit_price_YES, max_price_YES), 2)
             
-            # Safety check: Never buy if sum exceeds 1.00
-            if no_entry_cost > 0 and no_entry_cost + limit_price_YES >= 1.00:
-                logger.warning(
-                    f"[INVENTORY] Rebalancing blocked: NO cost {no_entry_cost:.4f} + "
-                    f"YES price {limit_price_YES:.4f} >= 1.00"
-                )
-                return False
+            # Safety check: Never buy if sum exceeds 1.00 (with 2-decimal precision)
+            if no_entry_cost > 0:
+                total_cost = round(no_entry_cost + limit_price_YES, 2)
+                if total_cost >= 1.00:
+                    logger.warning(
+                        f"[INVENTORY] Rebalancing blocked: NO cost {no_entry_cost:.2f} + "
+                        f"YES price {limit_price_YES:.2f} = {total_cost:.2f} >= 1.00"
+                    )
+                    return False
             
             # Calculate order size to bring closer to balance
             target_shares = no_shares  # Aim to match NO shares
@@ -585,8 +592,8 @@ class TradingBot:
             
             logger.info(
                 f"[INVENTORY] Balancing shares... Need {needed_shares:.2f} more of YES | "
-                f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.4f} | "
-                f"Buying YES at {limit_price_YES:.4f} ({order_size_shares:.2f} shares)"
+                f"Current: {yes_shares:.2f} YES vs {no_shares:.2f} NO @ {no_entry_cost:.2f} | "
+                f"Buying YES at {limit_price_YES:.2f} ({order_size_shares:.2f} shares)"
             )
             
             result = self._place_single_order(
@@ -597,10 +604,11 @@ class TradingBot:
             )
             
             if result:
+                total_cost = round(no_entry_cost + limit_price_YES, 2)
                 logger.info(
-                    f"[INVENTORY] Rebalancing: {yes_shares + order_size_shares:.2f} YES @ {limit_price_YES:.4f} vs "
-                    f"{no_shares:.2f} NO @ {no_entry_cost:.4f} | "
-                    f"Total Cost: {no_entry_cost + limit_price_YES:.4f}"
+                    f"[INVENTORY] Rebalancing: {yes_shares + order_size_shares:.2f} YES @ {limit_price_YES:.2f} vs "
+                    f"{no_shares:.2f} NO @ {no_entry_cost:.2f} | "
+                    f"Total Cost: {total_cost:.2f}"
                 )
                 return True
             return False
@@ -824,7 +832,7 @@ class TradingBot:
                 self.market_client.log_orderbook_depth(self.no_token_id)
                 self.last_orderbook_log_time = current_time
             
-            # Step B: Maker Strategy - Calculate target bid prices (Priority Legging)
+            # Step B: Maker Strategy - Calculate target bid prices with 2-decimal precision
             target_prices = self.calculate_target_bid_prices(
                 best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO
             )
@@ -833,10 +841,11 @@ class TradingBot:
                 logger.warning("[MAKER] Failed to calculate target bid prices - skipping cycle")
                 return
             
-            target_bid_YES, target_bid_NO, expensive_side = target_prices
+            # CRITICAL: Define limit_price_YES and limit_price_NO in main function scope
+            limit_price_YES, limit_price_NO, expensive_side = target_prices
             
             # Check and refresh stale orders (> 10 seconds)
-            if self.check_and_refresh_stale_orders(target_bid_YES, target_bid_NO):
+            if self.check_and_refresh_stale_orders(limit_price_YES, limit_price_NO):
                 # Re-fetch prices after canceling stale orders
                 time.sleep(1)
                 prices = self.get_market_prices()
@@ -846,27 +855,24 @@ class TradingBot:
                         best_bid_YES, best_ask_YES, best_bid_NO, best_ask_NO
                     )
                     if target_prices:
-                        target_bid_YES, target_bid_NO, expensive_side = target_prices
+                        limit_price_YES, limit_price_NO, expensive_side = target_prices
                     else:
                         logger.warning("[MAKER] Failed to recalculate target prices after refresh - skipping trade")
                         return
             
             # FILTER 1: Extreme Price Filter (0.10 - 0.90 range)
-            if not self.check_price_extreme_filter(target_bid_YES, target_bid_NO):
+            if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
                 return  # Skip this cycle
             
-            # FILTER 2: Golden Rule Hard Stop (Sum < 1.00)
-            # Verify target prices sum to 0.99 (Maker strategy guarantee)
-            if abs((target_bid_YES + target_bid_NO) - 0.99) > 0.001:
+            # FILTER 2: Golden Rule Hard Stop (Sum <= 0.99 with 2-decimal precision)
+            price_sum = round(limit_price_YES + limit_price_NO, 2)
+            if price_sum > 0.99:
                 logger.warning(
-                    f"[MAKER] Target prices don't sum to 0.99: "
-                    f"{target_bid_YES:.4f} + {target_bid_NO:.4f} = {target_bid_YES + target_bid_NO:.4f}"
+                    f"[MAKER] Price sum exceeds 0.99: {limit_price_YES:.2f} + {limit_price_NO:.2f} = {price_sum:.2f}"
                 )
                 return
             
             # Calculate metrics for logging
-            # Maker Strategy: Target Sum is always 0.99 (guaranteed profit)
-            target_sum = target_bid_YES + target_bid_NO
             yes_shares = self.inventory["YES"]
             no_shares = self.inventory["NO"]
             imbalance = self.get_inventory_imbalance()
@@ -877,13 +883,13 @@ class TradingBot:
             no_spread = best_ask_NO - best_bid_NO
             max_spread = max(yes_spread, no_spread)
             
-            # Enhanced logging every cycle - show Maker strategy targets
+            # Enhanced logging every cycle - show Maker strategy targets with 2-decimal precision
             logger.info(
                 f"[Inventory] YES: {yes_shares:.2f} | NO: {no_shares:.2f} | Imbalance: {imbalance:.2f}"
             )
             logger.info(
-                f"[MAKER] Target Locked: YES @ {target_bid_YES:.4f} | NO @ {target_bid_NO:.4f} | "
-                f"Sum: {target_sum:.4f} | Expensive Side: {expensive_side}"
+                f"[MAKER] Precision Targets: YES @ {limit_price_YES:.2f} | NO @ {limit_price_NO:.2f} | "
+                f"Sum: {price_sum:.2f} | Expensive Side: {expensive_side}"
             )
             logger.info(
                 f"[Pulse] YES Bid: {best_bid_YES:.4f} Ask: {best_ask_YES:.4f} | "
