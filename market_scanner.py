@@ -410,32 +410,42 @@ class MarketScanner:
         
         return (yes_token_id, no_token_id)
     
-    def _get_today_date_string(self) -> str:
+    def _get_date_string(self, days_offset: int = 0) -> str:
         """
-        Get today's date string in Polymarket format (e.g., "Jan 3" or "Jan 03")
+        Get date string in Polymarket format (e.g., "Jan 3")
         Polymarket uses format: "Bitcoin Up or Down [Month] [Day]"
+        Day is single digit (no leading zero) when < 10
         
+        Args:
+            days_offset: Days to add to today (0 = today, 1 = tomorrow)
+            
         Returns:
-            Date string in format "Mon DD" (e.g., "Jan 3" or "Jan 03")
+            Date string in format "Mon D" (e.g., "Jan 3", "Feb 15")
         """
         current_time = self.get_utc_now()
+        target_time = current_time + timedelta(days=days_offset)
         
         # Format: Month abbreviation + Day (e.g., "Jan 3")
+        # CRITICAL: Polymarket uses single digits (3, not 03)
         # Use %-d on Linux/Mac to remove zero-padding, but fallback to %d and strip manually
         try:
-            # Try Linux/Mac format first (no zero-pad)
-            date_str = current_time.strftime("%b %-d")
+            # Try Linux/Mac format first (no zero-pad) - %-d removes leading zero
+            date_str = target_time.strftime("%b %-d")
         except ValueError:
             # Windows doesn't support %-d, so strip leading zero manually
-            date_str = current_time.strftime("%b %d").replace(" 0", " ")
+            # Format with zero-padding first, then remove it
+            date_str = target_time.strftime("%b %d")
+            # Remove leading zero from day (e.g., "Jan 03" -> "Jan 3")
+            if date_str[4] == '0' and date_str[5].isdigit():
+                date_str = date_str[:4] + date_str[5:]
         
-        logger.debug(f"Today's date string: '{date_str}'")
         return date_str
     
     def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
         Fetch ACTIVE "Bitcoin Up or Down [Today's Date]" 15-minute markets using Gamma API
         Uses dynamic date-based search to find today's specific 15-minute prediction markets
+        Falls back to tomorrow's date if today returns 0 results
         
         Args:
             max_markets: Maximum number of markets to check (default: 1000)
@@ -446,34 +456,60 @@ class MarketScanner:
         all_markets = []
         
         # Calculate today's date string (e.g., "Jan 3")
-        today_date_str = self._get_today_date_string()
+        today_date_str = self._get_date_string(days_offset=0)
         
-        # Strategy: Use dynamic date-based search to target today's specific markets
+        # Strategy: Use highly specific date-based search to target today's markets
         # Polymarket format: "Bitcoin Up or Down [Month] [Day]" (e.g., "Bitcoin Up or Down Jan 3")
-        search_queries = [
-            f"Bitcoin Up or Down {today_date_str}",  # Primary: Exact format with today's date
-            f"BTC Up or Down {today_date_str}"       # Fallback: Alternative format
-        ]
+        primary_query = f"Bitcoin Up or Down {today_date_str}"
         
-        for search_query in search_queries:
-            logger.info(f"Searching Gamma API for: '{search_query}'")
-            markets = self.market_client.get_active_markets_gamma(
+        logger.info(f"Searching for specific daily market: '{primary_query}'")
+        markets = self.market_client.get_active_markets_gamma(
+            max_markets=max_markets,
+            search_query=primary_query
+        )
+        
+        if markets:
+            logger.info(f"✓ Found {len(markets)} markets with search query '{primary_query}'")
+            all_markets.extend(markets)
+        else:
+            logger.warning(f"⚠️  No markets found for today ({today_date_str}), trying tomorrow...")
+            
+            # FALLBACK: Try next day's date (maybe date just changed or markets start early)
+            tomorrow_date_str = self._get_date_string(days_offset=1)
+            fallback_query = f"Bitcoin Up or Down {tomorrow_date_str}"
+            
+            logger.info(f"Searching for specific daily market (fallback): '{fallback_query}'")
+            fallback_markets = self.market_client.get_active_markets_gamma(
                 max_markets=max_markets,
-                search_query=search_query
+                search_query=fallback_query
             )
             
-            if markets:
-                logger.info(f"Found {len(markets)} markets with search query '{search_query}'")
-                # Merge results, avoiding duplicates
-                existing_ids = {m.get("id") for m in all_markets if m.get("id")}
-                for market in markets:
-                    if market.get("id") not in existing_ids:
-                        all_markets.append(market)
+            if fallback_markets:
+                logger.info(f"✓ Found {len(fallback_markets)} markets with fallback query '{fallback_query}'")
+                all_markets.extend(fallback_markets)
             else:
-                logger.warning(f"No markets found with search query '{search_query}'")
+                logger.warning(f"⚠️  No markets found for tomorrow ({tomorrow_date_str}) either")
+        
+        # Also try alternative format (BTC instead of Bitcoin) if we have few results
+        if len(all_markets) < 5:
+            logger.info("Trying alternative format: 'BTC Up or Down'...")
+            for date_str in [today_date_str, self._get_date_string(days_offset=1)]:
+                alt_query = f"BTC Up or Down {date_str}"
+                logger.info(f"Searching for: '{alt_query}'")
+                alt_markets = self.market_client.get_active_markets_gamma(
+                    max_markets=max_markets,
+                    search_query=alt_query
+                )
+                
+                if alt_markets:
+                    logger.info(f"Found {len(alt_markets)} markets with '{alt_query}'")
+                    existing_ids = {m.get("id") for m in all_markets if m.get("id")}
+                    for market in alt_markets:
+                        if market.get("id") not in existing_ids:
+                            all_markets.append(market)
         
         logger.info(
-            f"Fetched {len(all_markets)} total 'Up or Down' BTC markets for {today_date_str} "
+            f"Fetched {len(all_markets)} total 'Up or Down' BTC markets "
             f"from Gamma API (date-targeted server-side search)"
         )
         return all_markets

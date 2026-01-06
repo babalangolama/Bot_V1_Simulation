@@ -549,7 +549,8 @@ class MarketClient:
                     'offset': offset
                 }
                 
-                # Add search query if provided (server-side filtering)
+                # CRITICAL: Add search query if provided (server-side filtering)
+                # This MUST be added to params before the request
                 if search_query:
                     params['q'] = search_query
                     logger.info(
@@ -563,16 +564,25 @@ class MarketClient:
                 from urllib.parse import urlencode
                 query_string = urlencode(params)
                 full_url = f"{base_url}?{query_string}"
-                logger.debug(f"HTTP Request URL: {full_url}")
+                logger.info(f"HTTP Request URL: {full_url}")
                 
+                # Make the request - requests library will automatically add params to query string
                 response = requests.get(base_url, params=params, timeout=30)
                 response.raise_for_status()
                 
-                # Verify the request URL included our parameters
-                if search_query and search_query not in str(response.request.url):
-                    logger.warning(
-                        f"⚠️  WARNING: Search query '{search_query}' may not be in request URL: {response.request.url}"
-                    )
+                # CRITICAL VERIFICATION: Check that search query is actually in the request URL
+                request_url = str(response.request.url)
+                if search_query:
+                    # URL-encode the search query for comparison (spaces become + or %20)
+                    encoded_query = search_query.replace(" ", "+")
+                    if encoded_query not in request_url and search_query.replace(" ", "%20") not in request_url:
+                        logger.error(
+                            f"❌ CRITICAL: Search query '{search_query}' NOT found in request URL!"
+                        )
+                        logger.error(f"   Request URL: {request_url}")
+                        logger.error(f"   Expected query param: q={encoded_query}")
+                    else:
+                        logger.debug(f"✓ Verified search query is in request URL")
                 
                 data = response.json()
                 
