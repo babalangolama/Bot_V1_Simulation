@@ -523,6 +523,7 @@ class TradingBot:
     def check_and_refresh_stale_orders(self, limit_price_YES: float, limit_price_NO: float) -> bool:
         """
         Check for stale orders (> 10 seconds old) and refresh them
+        Uses our own order tracking (self.active_orders) for accurate timing
         
         Returns:
             True if any orders were refreshed, False otherwise
@@ -531,25 +532,43 @@ class TradingBot:
         orders_by_side = self.get_active_orders_by_side()
         refreshed = False
         
-        # Check YES orders
+        # Check YES orders using our tracking
+        if self.active_orders["YES"]:
+            tracked_time = self.active_orders["YES"].get("timestamp", 0)
+            if (current_time - tracked_time) > self.order_timeout_seconds:
+                order_id = self.active_orders["YES"].get("order_id")
+                if order_id:
+                    logger.warning(f"YES order {order_id} is stale (>10s) - canceling and refreshing...")
+                    self.market_client.cancel_order(order_id)
+                    self.active_orders["YES"] = None  # Clear tracking
+                    refreshed = True
+        
+        # Also check actual YES orders from API (in case tracking is out of sync)
         for order in orders_by_side["YES"]:
             order_id = order.get("order_id") or order.get("id") or order.get("orderId")
-            order_time = order.get("created_at") or order.get("timestamp") or current_time
-            
-            # If order is older than timeout, cancel and refresh
-            if isinstance(order_time, (int, float)) and (current_time - order_time) > self.order_timeout_seconds:
-                logger.warning(f"YES order {order_id} is stale (>10s) - canceling and refreshing...")
+            if order_id and self.active_orders["YES"] and self.active_orders["YES"].get("order_id") != order_id:
+                # Found an order we're not tracking - cancel it (orphaned order)
+                logger.warning(f"Found untracked YES order {order_id} - canceling...")
                 self.market_client.cancel_order(order_id)
                 refreshed = True
         
-        # Check NO orders
+        # Check NO orders using our tracking
+        if self.active_orders["NO"]:
+            tracked_time = self.active_orders["NO"].get("timestamp", 0)
+            if (current_time - tracked_time) > self.order_timeout_seconds:
+                order_id = self.active_orders["NO"].get("order_id")
+                if order_id:
+                    logger.warning(f"NO order {order_id} is stale (>10s) - canceling and refreshing...")
+                    self.market_client.cancel_order(order_id)
+                    self.active_orders["NO"] = None  # Clear tracking
+                    refreshed = True
+        
+        # Also check actual NO orders from API (in case tracking is out of sync)
         for order in orders_by_side["NO"]:
             order_id = order.get("order_id") or order.get("id") or order.get("orderId")
-            order_time = order.get("created_at") or order.get("timestamp") or current_time
-            
-            # If order is older than timeout, cancel and refresh
-            if isinstance(order_time, (int, float)) and (current_time - order_time) > self.order_timeout_seconds:
-                logger.warning(f"NO order {order_id} is stale (>10s) - canceling and refreshing...")
+            if order_id and self.active_orders["NO"] and self.active_orders["NO"].get("order_id") != order_id:
+                # Found an order we're not tracking - cancel it (orphaned order)
+                logger.warning(f"Found untracked NO order {order_id} - canceling...")
                 self.market_client.cancel_order(order_id)
                 refreshed = True
         
@@ -620,6 +639,11 @@ class TradingBot:
                 if prices:
                     best_bid_YES, best_bid_NO = prices
                     limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+                    
+                    # Re-verify Golden Rule after refresh
+                    if not self.check_golden_rule(limit_price_YES, limit_price_NO):
+                        logger.warning("Golden Rule violated after order refresh - skipping trade")
+                        return
             
             # FILTER 1: Extreme Price Filter (0.10 - 0.90 range)
             if not self.check_price_extreme_filter(limit_price_YES, limit_price_NO):
