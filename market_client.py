@@ -1,0 +1,258 @@
+"""
+Market Client Wrapper for py-clob-client
+Handles connection, orderbook fetching, and order placement
+"""
+import logging
+from typing import Dict, Optional, List, Tuple
+from py_clob_client.client import ClobClient
+from py_clob_client.constants import POLYGON
+from config import (
+    PRIVATE_KEY,
+    POLYMARKET_API_KEY,
+    POLYMARKET_SECRET,
+    POLYMARKET_PASSPHRASE,
+    POLYGON_RPC_URL,
+    CHAIN_ID
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class MarketClient:
+    """Wrapper class for ClobClient to handle Polymarket interactions"""
+    
+    def __init__(self):
+        """Initialize the ClobClient with L2 authentication"""
+        try:
+            # Initialize ClobClient
+            self.client = ClobClient(
+                host="https://clob.polymarket.com",
+                key=PRIVATE_KEY,
+                chain_id=CHAIN_ID,
+                signature_type=1
+            )
+            
+            # Set API credentials for L2 authentication
+            # If API credentials are provided, use them directly
+            # Otherwise, derive from private key
+            if POLYMARKET_API_KEY and POLYMARKET_SECRET and POLYMARKET_PASSPHRASE:
+                # Create API credentials object manually
+                api_creds = {
+                    "api_key": POLYMARKET_API_KEY,
+                    "api_secret": POLYMARKET_SECRET,
+                    "api_passphrase": POLYMARKET_PASSPHRASE
+                }
+                self.client.set_api_creds(api_creds)
+            else:
+                # Derive API credentials from private key
+                api_creds = self.client.create_or_derive_api_creds()
+                self.client.set_api_creds(api_creds)
+            
+            logger.info("MarketClient initialized successfully")
+            
+        except Exception as e:
+            logger.error(f"Failed to initialize MarketClient: {e}")
+            raise
+    
+    def get_orderbook(self, market_id: str) -> Optional[Dict]:
+        """
+        Fetch the orderbook for a given market
+        
+        Args:
+            market_id: The market identifier
+            
+        Returns:
+            Orderbook dictionary with bids and asks, or None if error
+        """
+        try:
+            orderbook = self.client.get_orderbook(market_id)
+            return orderbook
+        except Exception as e:
+            logger.error(f"Error fetching orderbook for market {market_id}: {e}")
+            return None
+    
+    def get_best_bid_ask(self, market_id: str) -> Optional[Tuple[float, float, float, float]]:
+        """
+        Get the best bid and ask prices and sizes
+        
+        Args:
+            market_id: The market identifier
+            
+        Returns:
+            Tuple of (best_bid_price, best_bid_size, best_ask_price, best_ask_size)
+            or None if error
+        """
+        orderbook = self.get_orderbook(market_id)
+        if not orderbook:
+            return None
+        
+        try:
+            bids = orderbook.get("bids", [])
+            asks = orderbook.get("asks", [])
+            
+            if not bids or not asks:
+                return None
+            
+            # Best bid is the highest price (first in sorted list)
+            best_bid = bids[0] if bids else None
+            # Best ask is the lowest price (first in sorted list)
+            best_ask = asks[0] if asks else None
+            
+            if not best_bid or not best_ask:
+                return None
+            
+            return (
+                float(best_bid.get("price", 0)),
+                float(best_bid.get("size", 0)),
+                float(best_ask.get("price", 0)),
+                float(best_ask.get("size", 0))
+            )
+        except Exception as e:
+            logger.error(f"Error parsing orderbook: {e}")
+            return None
+    
+    def place_limit_order(
+        self,
+        market_id: str,
+        side: str,
+        price: float,
+        size: float,
+        order_type: str = "LIMIT"
+    ) -> Optional[Dict]:
+        """
+        Place a limit order
+        
+        Args:
+            market_id: The market identifier
+            side: "BUY" or "SELL"
+            price: Limit price
+            size: Order size in shares
+            order_type: Order type (default: "LIMIT")
+            
+        Returns:
+            Order response dictionary or None if error
+        """
+        try:
+            # ClobClient expects price and size as strings or floats
+            order = self.client.create_order(
+                token_id=market_id,
+                side=side.upper(),
+                price=str(price),
+                size=str(size),
+                order_type=order_type
+            )
+            
+            result = self.client.place_order(order)
+            logger.info(f"Placed {side} order: {size} shares at {price}")
+            return result
+            
+        except Exception as e:
+            logger.error(f"Error placing order: {e}")
+            return None
+    
+    def place_market_order(
+        self,
+        market_id: str,
+        side: str,
+        size: float
+    ) -> Optional[Dict]:
+        """
+        Place a market order (takes the best available price)
+        
+        Args:
+            market_id: The market identifier
+            side: "BUY" or "SELL"
+            size: Order size in shares
+            
+        Returns:
+            Order response dictionary or None if error
+        """
+        try:
+            # For market orders, we use the best ask (for buys) or best bid (for sells)
+            best_bid_ask = self.get_best_bid_ask(market_id)
+            if not best_bid_ask:
+                logger.error("Cannot place market order: no orderbook data")
+                return None
+            
+            best_bid_price, _, best_ask_price, _ = best_bid_ask
+            
+            if side.upper() == "BUY":
+                price = best_ask_price  # Take the ask
+            else:
+                price = best_bid_price  # Hit the bid
+            
+            return self.place_limit_order(market_id, side, price, size, order_type="MARKET")
+            
+        except Exception as e:
+            logger.error(f"Error placing market order: {e}")
+            return None
+    
+    def cancel_order(self, order_id: str) -> bool:
+        """
+        Cancel an existing order
+        
+        Args:
+            order_id: The order identifier
+            
+        Returns:
+            True if successful, False otherwise
+        """
+        try:
+            result = self.client.cancel_order(order_id)
+            logger.info(f"Canceled order: {order_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Error canceling order {order_id}: {e}")
+            return False
+    
+    def get_open_orders(self, market_id: Optional[str] = None) -> List[Dict]:
+        """
+        Get all open orders, optionally filtered by market
+        
+        Args:
+            market_id: Optional market identifier to filter orders
+            
+        Returns:
+            List of open orders
+        """
+        try:
+            orders = self.client.get_orders()
+            if market_id:
+                orders = [o for o in orders if o.get("token_id") == market_id]
+            return orders
+        except Exception as e:
+            logger.error(f"Error fetching open orders: {e}")
+            return []
+    
+    def get_balances(self) -> Dict[str, float]:
+        """
+        Get current token balances
+        
+        Returns:
+            Dictionary mapping token addresses to balances
+        """
+        try:
+            balances = self.client.get_balances()
+            return balances
+        except Exception as e:
+            logger.error(f"Error fetching balances: {e}")
+            return {}
+    
+    def get_market_info(self, market_id: str) -> Optional[Dict]:
+        """
+        Get market information including end time
+        
+        Args:
+            market_id: The market identifier
+            
+        Returns:
+            Market information dictionary or None if error
+        """
+        try:
+            market = self.client.get_market(market_id)
+            return market
+        except Exception as e:
+            logger.error(f"Error fetching market info for {market_id}: {e}")
+            return None
+
