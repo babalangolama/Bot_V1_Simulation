@@ -414,7 +414,7 @@ class MarketScanner:
         """
         Get date string in Polymarket format (e.g., "Jan 3")
         Polymarket uses format: "Bitcoin Up or Down [Month] [Day]"
-        Day is single digit (no leading zero) when < 10
+        CRITICAL: Day must be single digit (no leading zero) when < 10
         
         Args:
             days_offset: Days to add to today (0 = today, 1 = tomorrow)
@@ -422,22 +422,14 @@ class MarketScanner:
         Returns:
             Date string in format "Mon D" (e.g., "Jan 3", "Feb 15")
         """
-        current_time = self.get_utc_now()
-        target_time = current_time + timedelta(days=days_offset)
+        now = self.get_utc_now()
+        target_time = now + timedelta(days=days_offset)
         
-        # Format: Month abbreviation + Day (e.g., "Jan 3")
-        # CRITICAL: Polymarket uses single digits (3, not 03)
-        # Use %-d on Linux/Mac to remove zero-padding, but fallback to %d and strip manually
-        try:
-            # Try Linux/Mac format first (no zero-pad) - %-d removes leading zero
-            date_str = target_time.strftime("%b %-d")
-        except ValueError:
-            # Windows doesn't support %-d, so strip leading zero manually
-            # Format with zero-padding first, then remove it
-            date_str = target_time.strftime("%b %d")
-            # Remove leading zero from day (e.g., "Jan 03" -> "Jan 3")
-            if date_str[4] == '0' and date_str[5].isdigit():
-                date_str = date_str[:4] + date_str[5:]
+        # CRITICAL FORMATTING: Use simple format that works on all platforms
+        # Format: Month abbreviation + Day (no leading zero)
+        # Example: "Jan 3" (not "Jan 03")
+        # Logic: f"{now.strftime('%b')} {now.day}" - this ensures no leading zero
+        date_str = f"{target_time.strftime('%b')} {target_time.day}"
         
         return date_str
     
@@ -475,7 +467,8 @@ class MarketScanner:
             logger.warning(f"⚠️  No markets found for today ({today_date_str}), trying tomorrow...")
             
             # FALLBACK: Try next day's date (maybe date just changed or markets start early)
-            tomorrow_date_str = self._get_date_string(days_offset=1)
+            tomorrow = now + timedelta(days=1)
+            tomorrow_date_str = f"{tomorrow.strftime('%b')} {tomorrow.day}"  # "Jan 4"
             fallback_query = f"Bitcoin Up or Down {tomorrow_date_str}"
             
             logger.info(f"Searching for specific daily market (fallback): '{fallback_query}'")
@@ -493,7 +486,10 @@ class MarketScanner:
         # Also try alternative format (BTC instead of Bitcoin) if we have few results
         if len(all_markets) < 5:
             logger.info("Trying alternative format: 'BTC Up or Down'...")
-            for date_str in [today_date_str, self._get_date_string(days_offset=1)]:
+            # Get both today and tomorrow date strings
+            tomorrow = now + timedelta(days=1)
+            tomorrow_date_str = f"{tomorrow.strftime('%b')} {tomorrow.day}"
+            for date_str in [today_date_str, tomorrow_date_str]:
                 alt_query = f"BTC Up or Down {date_str}"
                 logger.info(f"Searching for: '{alt_query}'")
                 alt_markets = self.market_client.get_active_markets_gamma(
