@@ -34,6 +34,7 @@ class TradingBot:
         self.yes_token_id = None
         self.no_token_id = None
         self.market_id = None
+        self.condition_id = None
         
         # Inventory tracking (YES and NO shares)
         self.inventory = {
@@ -74,6 +75,7 @@ class TradingBot:
         self.yes_token_id = market.get("yes_token_id")
         self.no_token_id = market.get("no_token_id")
         self.market_id = market.get("id")
+        self.condition_id = market.get("condition_id") or market.get("conditionId") or self.market_id
         self.current_market = market
         
         if not self.yes_token_id or not self.no_token_id:
@@ -82,6 +84,7 @@ class TradingBot:
         
         logger.info(f"Market setup complete:")
         logger.info(f"  Market ID: {self.market_id}")
+        logger.info(f"  Condition ID: {self.condition_id}")
         logger.info(f"  YES Token: {self.yes_token_id}")
         logger.info(f"  NO Token: {self.no_token_id}")
         
@@ -413,6 +416,9 @@ class TradingBot:
         last_market_rescan = time.time()
         market_rescan_interval = 5 * 60  # Re-scan market every 5 minutes
         
+        last_sum_log_time = time.time()
+        sum_log_interval = 2.0  # Log sum every 2 seconds
+        
         try:
             while self.running:
                 try:
@@ -427,25 +433,31 @@ class TradingBot:
                     # Execute trading cycle
                     self.execute_trading_cycle()
                     
-                    # Log current inventory and Golden Rule status
-                    prices = self.get_market_prices()
-                    if prices:
-                        best_bid_YES, best_bid_NO = prices
-                        limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
-                        price_sum = limit_price_YES + limit_price_NO
-                        safe_to_trade = price_sum <= 1.00
+                    # Log sum of Best Bid YES + Best Bid NO every 2 seconds
+                    current_time = time.time()
+                    if current_time - last_sum_log_time >= sum_log_interval:
+                        prices = self.get_market_prices()
+                        if prices:
+                            best_bid_YES, best_bid_NO = prices
+                            limit_price_YES, limit_price_NO = self.calculate_limit_prices(best_bid_YES, best_bid_NO)
+                            price_sum = limit_price_YES + limit_price_NO
+                            safe_to_trade = price_sum < 0.99
+                            
+                            logger.info(
+                                f"[Market Pulse] YES Bid: {best_bid_YES:.4f} | NO Bid: {best_bid_NO:.4f} | "
+                                f"Sum: {price_sum:.4f} | "
+                                f"{'✅ Safe to Trade (Sum < 0.99)' if safe_to_trade else '❌ Sum >= 0.99'}"
+                            )
+                            
+                            # Log inventory status
+                            logger.info(
+                                f"[Inventory] YES: {self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
+                                f"NO: {self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
+                            )
+                        else:
+                            logger.warning("[Market Pulse] Could not fetch market prices")
                         
-                        logger.info(
-                            f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
-                            f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f} | "
-                            f"[YES: {limit_price_YES:.2f} | NO: {limit_price_NO:.2f} | Sum: {price_sum:.2f}] "
-                            f"{'✅ Safe to Trade' if safe_to_trade else '❌ Sum > 1.00'}"
-                        )
-                    else:
-                        logger.info(
-                            f"Inventory: YES={self.inventory['YES']:.2f} @ {self.entry_costs['YES']:.4f}, "
-                            f"NO={self.inventory['NO']:.2f} @ {self.entry_costs['NO']:.4f}"
-                        )
+                        last_sum_log_time = current_time
                     
                 except KeyboardInterrupt:
                     logger.info("Received interrupt signal - shutting down...")

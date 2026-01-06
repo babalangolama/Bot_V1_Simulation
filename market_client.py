@@ -299,6 +299,7 @@ class MarketClient:
             List of open orders
         """
         try:
+            # Polymarket CLOB SDK uses get_orders() which returns open orders
             orders = self.client.get_orders()
             if market_id:
                 orders = [o for o in orders if o.get("token_id") == market_id]
@@ -309,7 +310,7 @@ class MarketClient:
     
     def get_balances(self) -> Dict[str, float]:
         """
-        Get current token balances
+        Get current token balances (deprecated - use get_collateral_balance instead)
         
         Returns:
             Dictionary mapping token addresses to balances
@@ -320,6 +321,35 @@ class MarketClient:
         except Exception as e:
             logger.error(f"Error fetching balances: {e}")
             return {}
+    
+    def get_collateral_balance(self) -> float:
+        """
+        Get collateral balance (USDC) from Polymarket
+        
+        Returns:
+            Collateral balance as float, or 0.0 if error
+        """
+        try:
+            # Polymarket CLOB SDK uses get_balance_allowance for collateral
+            # This returns the available collateral balance
+            balance_info = self.client.get_balance_allowance()
+            if balance_info and isinstance(balance_info, dict):
+                # Extract balance from response (format may vary)
+                balance = balance_info.get("balance") or balance_info.get("available") or balance_info.get("amount", 0.0)
+                return float(balance)
+            return 0.0
+        except Exception as e:
+            logger.error(f"Error fetching collateral balance: {e}")
+            # Fallback to get_balances() if available
+            try:
+                balances = self.get_balances()
+                # Look for USDC balance
+                for key, value in balances.items():
+                    if "usdc" in key.lower() or "usd" in key.lower():
+                        return float(value)
+            except:
+                pass
+            return 0.0
     
     def get_market_info(self, market_id: str) -> Optional[Dict]:
         """
