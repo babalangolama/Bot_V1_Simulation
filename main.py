@@ -111,6 +111,13 @@ class TradingBot:
         self.condition_id = market.get("condition_id") or market.get("conditionId") or self.market_id
         self.current_market = market
         
+        # Calculate market expiry time for redemption tracking
+        time_remaining = self.scanner.get_time_remaining_minutes(market)
+        if time_remaining is not None:
+            self.market_expiry_time = time.time() + (time_remaining * 60)
+        else:
+            self.market_expiry_time = None
+        
         if not self.yes_token_id or not self.no_token_id:
             logger.error("Market missing token IDs")
             return False
@@ -120,6 +127,8 @@ class TradingBot:
         logger.info(f"  Condition ID: {self.condition_id}")
         logger.info(f"  YES Token: {self.yes_token_id}")
         logger.info(f"  NO Token: {self.no_token_id}")
+        if self.market_expiry_time:
+            logger.info(f"  Expires at: {time.ctime(self.market_expiry_time)}")
         
         return True
     
