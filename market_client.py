@@ -63,8 +63,10 @@ class MarketClient:
             # Get Polygon RPC URL from .env (fallback to default)
             polygon_rpc_url = os.getenv("POLYGON_RPC_URL", "https://polygon-rpc.com")
             
-            # Initialize Web3 for balance checking
+            # Initialize Web3 for balance checking and redemption
             self.w3 = Web3(Web3.HTTPProvider(polygon_rpc_url))
+            # CRITICAL: Use Web3 v7 compatible middleware for Polygon
+            self.w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
             if not self.w3.is_connected():
                 logger.warning(f"Could not connect to Polygon RPC: {polygon_rpc_url}")
             
