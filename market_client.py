@@ -3,6 +3,7 @@ Market Client Wrapper for py-clob-client
 Handles connection, orderbook fetching, and order placement
 """
 import logging
+import requests
 from typing import Dict, Optional, List, Tuple
 from py_clob_client.client import ClobClient
 from py_clob_client.constants import POLYGON
@@ -481,6 +482,224 @@ class MarketClient:
         """
         from urllib.parse import urlencode
         return urlencode(params)
+    
+    def get_active_markets_gamma(self, max_markets: int = 1000) -> List[Dict]:
+        """
+        Fetch ACTIVE markets from Gamma API (gamma-api.polymarket.com)
+        This is the correct API for market discovery (CLOB API doesn't support filtering)
+        
+        Args:
+            max_markets: Maximum number of markets to fetch (default: 1000)
+            
+        Returns:
+            List of market dictionaries from Gamma API
+        """
+        all_markets = []
+        offset = 0
+        limit = 100  # Gamma API typically returns 100 per page
+        page_count = 0
+        
+        logger.info(f"Fetching active markets from Gamma API (max {max_markets} markets)...")
+        
+        # Try different Gamma API endpoints
+        endpoints = [
+            "https://gamma-api.polymarket.com/markets",
+            "https://gamma-api.polymarket.com/events",
+            "https://gamma-api.polymarket.com/clob/markets"
+        ]
+        
+        base_url = None
+        for endpoint in endpoints:
+            try:
+                # Test endpoint with a small request
+                test_params = {
+                    'active': 'true',
+                    'closed': 'false',
+                    'limit': 1,
+                    'offset': 0
+                }
+                response = requests.get(endpoint, params=test_params, timeout=10)
+                if response.status_code == 200:
+                    base_url = endpoint
+                    logger.info(f"✓ Gamma API endpoint found: {endpoint}")
+                    break
+            except Exception as e:
+                logger.debug(f"Endpoint {endpoint} failed: {e}")
+                continue
+        
+        if not base_url:
+            logger.error("Could not find working Gamma API endpoint")
+            return []
+        
+        while len(all_markets) < max_markets:
+            try:
+                page_count += 1
+                
+                # Build query parameters for Gamma API
+                params = {
+                    'active': 'true',
+                    'closed': 'false',
+                    'limit': limit,
+                    'offset': offset
+                }
+                
+                logger.debug(f"Fetching Gamma API page {page_count} (offset={offset}, limit={limit})...")
+                
+                response = requests.get(base_url, params=params, timeout=30)
+                response.raise_for_status()
+                
+                data = response.json()
+                
+                # Handle different response structures
+                markets_list = []
+                
+                if isinstance(data, list):
+                    # Response is directly a list of markets
+                    markets_list = data
+                elif isinstance(data, dict):
+                    # Response is wrapped in a dict
+                    # Try common keys
+                    markets_list = (
+                        data.get("markets") or 
+                        data.get("data") or 
+                        data.get("results") or 
+                        data.get("events") or
+                        []
+                    )
+                    
+                    # If markets are nested inside events
+                    if not markets_list and "events" in data:
+                        events = data["events"]
+                        if isinstance(events, list) and events:
+                            # Extract markets from events
+                            for event in events:
+                                if isinstance(event, dict):
+                                    event_markets = event.get("markets") or event.get("outcomes") or []
+                                    markets_list.extend(event_markets if isinstance(event_markets, list) else [])
+                
+                if not markets_list:
+                    logger.debug(f"Page {page_count} returned no markets - stopping pagination")
+                    break
+                
+                # Normalize market data structure (map Gamma API fields to expected format)
+                normalized_markets = []
+                for market in markets_list:
+                    normalized = self._normalize_gamma_market(market)
+                    if normalized:
+                        normalized_markets.append(normalized)
+                
+                all_markets.extend(normalized_markets)
+                logger.info(
+                    f"Gamma API page {page_count}: Got {len(markets_list)} markets "
+                    f"({len(normalized_markets)} normalized), total: {len(all_markets)}"
+                )
+                
+                # Check if we got fewer markets than requested (last page)
+                if len(markets_list) < limit:
+                    logger.debug("Got fewer markets than limit - reached end")
+                    break
+                
+                # Update offset for next page
+                offset += limit
+                
+                # Safety check
+                if len(all_markets) >= max_markets:
+                    logger.info(f"Reached max markets limit ({max_markets})")
+                    break
+                    
+            except requests.exceptions.RequestException as e:
+                logger.error(f"HTTP error fetching Gamma API page {page_count}: {e}")
+                break
+            except Exception as e:
+                logger.error(f"Error fetching Gamma API page {page_count}: {e}", exc_info=True)
+                break
+        
+        logger.info(f"Fetched {len(all_markets)} total active markets from Gamma API across {page_count} pages")
+        return all_markets[:max_markets]  # Trim to max if needed
+    
+    def _normalize_gamma_market(self, market: Dict) -> Optional[Dict]:
+        """
+        Normalize Gamma API market structure to match expected format
+        
+        Args:
+            market: Market dictionary from Gamma API
+            
+        Returns:
+            Normalized market dictionary or None if invalid
+        """
+        try:
+            normalized = {}
+            
+            # Map common fields
+            # ID
+            normalized["id"] = (
+                market.get("id") or 
+                market.get("market_id") or 
+                market.get("slug") or
+                market.get("_id")
+            )
+            
+            # Question/Title (for BTC detection)
+            normalized["question"] = (
+                market.get("question") or 
+                market.get("title") or 
+                market.get("name") or
+                market.get("slug") or
+                ""
+            )
+            
+            normalized["title"] = normalized["question"]
+            normalized["slug"] = market.get("slug") or market.get("id", "")
+            
+            # End date (critical for time window filtering)
+            normalized["end_date_iso"] = (
+                market.get("end_date_iso") or 
+                market.get("endDateISO") or
+                market.get("endDate") or
+                market.get("end_date") or
+                market.get("expiresAt") or
+                market.get("expires_at") or
+                market.get("endTime") or
+                market.get("end_time")
+            )
+            
+            # Active status
+            normalized["active"] = market.get("active", True)
+            normalized["closed"] = market.get("closed", False)
+            
+            # Token IDs (for orderbook/spread checking)
+            if "tokens" in market:
+                tokens = market["tokens"]
+                if isinstance(tokens, list) and len(tokens) >= 2:
+                    normalized["yesTokenId"] = tokens[0].get("token_id") if isinstance(tokens[0], dict) else tokens[0]
+                    normalized["noTokenId"] = tokens[1].get("token_id") if isinstance(tokens[1], dict) else tokens[1]
+            else:
+                normalized["yesTokenId"] = market.get("yesTokenId") or market.get("yes_token_id")
+                normalized["noTokenId"] = market.get("noTokenId") or market.get("no_token_id")
+            
+            # Volume
+            normalized["volume24h"] = (
+                market.get("volume24h") or 
+                market.get("volume_24h") or
+                market.get("volume") or
+                0.0
+            )
+            
+            # Copy any other useful fields
+            if "description" in market:
+                normalized["description"] = market["description"]
+            if "category" in market:
+                normalized["category"] = market["category"]
+            
+            # Ensure we have at least an ID
+            if not normalized.get("id"):
+                return None
+            
+            return normalized
+            
+        except Exception as e:
+            logger.debug(f"Error normalizing Gamma market: {e}")
+            return None
     
     def get_usdc_balance(self) -> float:
         """

@@ -407,76 +407,21 @@ class MarketScanner:
     
     def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
-        Fetch all markets with pagination support
+        Fetch all ACTIVE markets using Gamma API (not CLOB API)
+        Gamma API supports active/closed filtering, CLOB API does not
         
         Args:
             max_markets: Maximum number of markets to check (default: 1000)
             
         Returns:
-            List of all market dictionaries (NO SLICING - return all fetched)
+            List of all active market dictionaries (NO SLICING - return all fetched)
         """
-        all_markets = []
-        cursor = None
-        page_count = 0
+        logger.info(f"Fetching active markets from Gamma API (max {max_markets} markets)...")
         
-        logger.info(f"Fetching markets with pagination (max {max_markets} markets)...")
+        # Use Gamma API for market discovery (supports active filtering)
+        all_markets = self.market_client.get_active_markets_gamma(max_markets=max_markets)
         
-        while len(all_markets) < max_markets:
-            try:
-                page_count += 1
-                logger.debug(f"Fetching page {page_count} (cursor: {cursor})...")
-                
-                # ALWAYS force active markets - pass active_only=True
-                # Try to fetch with cursor if available
-                if cursor:
-                    try:
-                        # Try different pagination parameter names, but ALWAYS with active=True
-                        page_markets = self.market_client.get_markets(active_only=True, cursor=cursor)
-                    except TypeError:
-                        try:
-                            page_markets = self.market_client.get_markets(active_only=True, next=cursor)
-                        except TypeError:
-                            # If cursor doesn't work, try without it but still force active
-                            page_markets = self.market_client.get_markets(active_only=True)
-                else:
-                    # First page - ALWAYS force active markets
-                    page_markets = self.market_client.get_markets(active_only=True)
-                
-                # Handle different response formats
-                if isinstance(page_markets, dict):
-                    # Response might be wrapped in a dict with 'data' or 'markets' key
-                    markets_list = page_markets.get("data") or page_markets.get("markets") or page_markets.get("results", [])
-                    # Check for next cursor
-                    cursor = page_markets.get("next") or page_markets.get("next_cursor") or page_markets.get("cursor")
-                elif isinstance(page_markets, list):
-                    markets_list = page_markets
-                    cursor = None  # No cursor info in list response
-                else:
-                    logger.warning(f"Unexpected response format: {type(page_markets)}")
-                    break
-                
-                if not markets_list:
-                    logger.debug(f"Page {page_count} returned no markets - stopping pagination")
-                    break
-                
-                all_markets.extend(markets_list)
-                logger.info(f"Page {page_count}: Got {len(markets_list)} markets (total: {len(all_markets)})")
-                
-                # If no cursor, we've reached the end
-                if not cursor:
-                    logger.debug("No cursor returned - reached end of pages")
-                    break
-                
-                # Safety check: if we got the same number of markets, might be stuck
-                if len(all_markets) >= max_markets:
-                    logger.info(f"Reached max markets limit ({max_markets})")
-                    break
-                    
-            except Exception as e:
-                logger.error(f"Error fetching page {page_count}: {e}")
-                break
-        
-        logger.info(f"Fetched {len(all_markets)} total markets across {page_count} pages")
+        logger.info(f"Fetched {len(all_markets)} total active markets from Gamma API")
         # DO NOT SLICE - return all fetched markets
         return all_markets
     
