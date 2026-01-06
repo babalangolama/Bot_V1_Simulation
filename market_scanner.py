@@ -1,7 +1,7 @@
 """
 BTC 15-Minute Market Scanner
 Specialized scanner for Bitcoin 15-minute price prediction markets
-FIXED: UTC timezone, pagination, and detailed debug logging
+FIXED: Robust field checking, detailed logging, and comprehensive string matching
 """
 import logging
 import time
@@ -26,6 +26,7 @@ class MarketScanner:
         """
         self.market_client = market_client
         self.last_scan_time = None
+        self.first_market_logged = False  # Flag to log first market structure only once
     
     def get_utc_now(self) -> datetime:
         """
@@ -36,47 +37,82 @@ class MarketScanner:
         """
         return datetime.now(timezone.utc)
     
-    def is_btc_market(self, market: Dict) -> bool:
+    def is_btc_market(self, market: Dict) -> Tuple[bool, str]:
         """
-        Check if market is a Bitcoin/BTC market
+        Check if market is a Bitcoin/BTC market with robust field checking
         
         Args:
             market: Market dictionary from API
             
         Returns:
-            True if market contains "Bitcoin" or "BTC" in name/description
+            Tuple of (is_btc, reason_string)
         """
-        # Check various fields for Bitcoin/BTC keywords
+        # Log first market structure for debugging
+        if not self.first_market_logged:
+            logger.info("=" * 80)
+            logger.info("SAMPLE MARKET DATA STRUCTURE (First Market):")
+            logger.info("=" * 80)
+            logger.info(f"Market keys: {list(market.keys())}")
+            logger.info(f"Full market data: {market}")
+            logger.info("=" * 80)
+            self.first_market_logged = True
+        
+        # Check multiple fields for Bitcoin/BTC keywords
+        # Try all possible field names that might contain the market title/question
         search_fields = [
             "question",
             "title",
             "name",
             "description",
             "market_question",
-            "market_title"
+            "market_title",
+            "slug",
+            "market_slug",
+            "text",
+            "market_text",
+            "label",
+            "market_label"
         ]
         
-        search_text = ""
-        market_question = "unknown"
+        # Build comprehensive search text from all available fields
+        text_to_search = ""
+        found_fields = []
+        
         for field in search_fields:
             if field in market:
                 value = str(market[field])
-                search_text += " " + value.lower()
-                if field in ["question", "market_question", "title"]:
-                    market_question = value
+                text_to_search += " " + value.lower()
+                found_fields.append(f"{field}='{value}'")
+        
+        # Also check nested structures
+        if "market" in market and isinstance(market["market"], dict):
+            for field in search_fields:
+                if field in market["market"]:
+                    value = str(market["market"][field])
+                    text_to_search += " " + value.lower()
+                    found_fields.append(f"market.{field}='{value}'")
         
         # Check for Bitcoin or BTC keywords
         keywords = ["bitcoin", "btc"]
-        is_btc = any(keyword in search_text for keyword in keywords)
+        is_btc = any(keyword in text_to_search for keyword in keywords)
         
-        if not is_btc:
-            logger.debug(f"Skipping '{market_question}': Not a Bitcoin/BTC market")
+        # Get a readable market identifier for logging
+        market_id = market.get("id") or market.get("market_id") or "unknown"
+        market_display = market.get("question") or market.get("title") or market.get("slug") or market_id
         
-        return is_btc
+        if is_btc:
+            logger.debug(
+                f"✓ BTC market found: '{market_display}' "
+                f"(matched in: {', '.join(found_fields) if found_fields else 'no fields'})"
+            )
+            return (True, f"BTC keyword found in: {', '.join(found_fields[:3])}")
+        else:
+            return (False, f"No BTC keywords in available fields")
     
     def get_market_end_time(self, market: Dict) -> Optional[datetime]:
         """
         Extract end time from market data (ensuring UTC timezone)
+        Prioritizes end_date_iso as specified
         
         Args:
             market: Market dictionary from API
@@ -84,7 +120,10 @@ class MarketScanner:
         Returns:
             End datetime in UTC timezone or None
         """
+        # Priority order: end_date_iso first, then other fields
         end_time_fields = [
+            "end_date_iso",  # Explicitly check this first
+            "endDateISO",
             "endDate",
             "end_date",
             "endTime",
@@ -93,36 +132,59 @@ class MarketScanner:
             "expires_at",
             "expiry",
             "expiryDate",
-            "end_date_iso",
-            "endDateISO"
+            "expiry_date_iso"
         ]
         
+        # Also check nested market object
+        market_obj = market.get("market", {}) if isinstance(market.get("market"), dict) else {}
+        
         for field in end_time_fields:
+            # Check top level
             if field in market:
-                try:
-                    value = market[field]
-                    # Handle different timestamp formats
-                    if isinstance(value, (int, float)):
-                        # Assume milliseconds if > 1e10, seconds otherwise
-                        if value > 1e10:
-                            dt = datetime.fromtimestamp(value / 1000, tz=timezone.utc)
-                        else:
-                            dt = datetime.fromtimestamp(value, tz=timezone.utc)
-                        return dt
-                    elif isinstance(value, str):
-                        from dateutil import parser
-                        dt = parser.parse(value)
-                        # Ensure UTC timezone
-                        if dt.tzinfo is None:
-                            # If no timezone info, assume UTC
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        else:
-                            # Convert to UTC if not already
-                            dt = dt.astimezone(timezone.utc)
-                        return dt
-                except Exception as e:
-                    logger.debug(f"Could not parse end time from field {field}: {e}")
-                    continue
+                value = market[field]
+                dt = self._parse_datetime(value)
+                if dt:
+                    return dt
+            
+            # Check nested market object
+            if field in market_obj:
+                value = market_obj[field]
+                dt = self._parse_datetime(value)
+                if dt:
+                    return dt
+        
+        return None
+    
+    def _parse_datetime(self, value) -> Optional[datetime]:
+        """
+        Parse datetime value into UTC datetime
+        
+        Args:
+            value: Datetime value (int, float, or string)
+            
+        Returns:
+            Datetime in UTC or None
+        """
+        try:
+            if isinstance(value, (int, float)):
+                # Assume milliseconds if > 1e10, seconds otherwise
+                if value > 1e10:
+                    return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+                else:
+                    return datetime.fromtimestamp(value, tz=timezone.utc)
+            elif isinstance(value, str):
+                from dateutil import parser
+                dt = parser.parse(value)
+                # Ensure UTC timezone
+                if dt.tzinfo is None:
+                    # If no timezone info, assume UTC
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    # Convert to UTC if not already
+                    dt = dt.astimezone(timezone.utc)
+                return dt
+        except Exception as e:
+            logger.debug(f"Could not parse datetime value {value}: {e}")
         
         return None
     
@@ -166,11 +228,16 @@ class MarketScanner:
         if time_remaining is None:
             return (False, "Cannot determine end time")
         
-        market_question = market.get("question") or market.get("title") or market.get("id", "unknown")
+        market_question = (
+            market.get("question") or 
+            market.get("title") or 
+            market.get("slug") or 
+            market.get("id", "unknown")
+        )
         
         # Check if market has already ended
         if time_remaining <= 0:
-            return (False, f"Market already ended ({time_remaining:.1f} mins ago)")
+            return (False, f"Time remaining {time_remaining:.1f} mins (already ended)")
         
         # Condition 1: Not too far (< 20 minutes)
         if time_remaining > 20.0:
@@ -314,15 +381,15 @@ class MarketScanner:
         
         return (yes_token_id, no_token_id)
     
-    def fetch_all_markets_with_pagination(self, max_markets: int = 500) -> List[Dict]:
+    def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
         Fetch all markets with pagination support
         
         Args:
-            max_markets: Maximum number of markets to check (default: 500)
+            max_markets: Maximum number of markets to check (default: 1000)
             
         Returns:
-            List of all market dictionaries
+            List of all market dictionaries (NO SLICING - return all fetched)
         """
         all_markets = []
         cursor = None
@@ -372,7 +439,7 @@ class MarketScanner:
                     break
                 
                 all_markets.extend(markets_list)
-                logger.debug(f"Page {page_count}: Got {len(markets_list)} markets (total: {len(all_markets)})")
+                logger.info(f"Page {page_count}: Got {len(markets_list)} markets (total: {len(all_markets)})")
                 
                 # If no cursor, we've reached the end
                 if not cursor:
@@ -389,7 +456,8 @@ class MarketScanner:
                 break
         
         logger.info(f"Fetched {len(all_markets)} total markets across {page_count} pages")
-        return all_markets[:max_markets]  # Trim to max if needed
+        # DO NOT SLICE - return all fetched markets
+        return all_markets
     
     def filter_btc_markets(self, markets: List[Dict]) -> List[Dict]:
         """
@@ -407,44 +475,58 @@ class MarketScanner:
         active_count = 0
         spread_count = 0
         
-        logger.info(f"Filtering {len(markets)} markets for BTC 15-minute markets...")
+        logger.info("=" * 80)
+        logger.info(f"FILTERING {len(markets)} MARKETS FOR BTC 15-MINUTE MARKETS")
+        logger.info("=" * 80)
         
-        for market in markets:
+        for idx, market in enumerate(markets):
             try:
-                market_question = market.get("question") or market.get("title") or market.get("id", "unknown")
+                # Get market identifier for logging
+                market_id = market.get("id") or market.get("market_id") or f"market_{idx}"
+                market_display = (
+                    market.get("question") or 
+                    market.get("title") or 
+                    market.get("slug") or 
+                    market_id
+                )
                 
-                # Check if BTC market
-                if not self.is_btc_market(market):
+                # Check if BTC market (returns tuple with reason)
+                is_btc, btc_reason = self.is_btc_market(market)
+                if not is_btc:
+                    if idx < 10:  # Log first 10 non-BTC markets for debugging
+                        logger.debug(f"[{idx}] Skipping '{market_display}': {btc_reason}")
                     continue
                 
                 btc_count += 1
-                logger.debug(f"Found BTC market: '{market_question}'")
+                logger.info(f"[{idx}] ✓ BTC market found: '{market_display}' - {btc_reason}")
                 
                 # Check if in time window
-                in_window, reason = self.is_market_in_time_window(market)
+                in_window, time_reason = self.is_market_in_time_window(market)
                 if not in_window:
-                    logger.info(f"Skipping '{market_question}': {reason}")
+                    logger.info(f"[{idx}] Skipping BTC market '{market_display}': {time_reason}")
                     continue
                 
                 time_window_count += 1
-                logger.debug(f"Market '{market_question}' passed time window check: {reason}")
+                logger.info(f"[{idx}] ✓ Time window check passed: '{market_display}' - {time_reason}")
                 
                 # Check if active and accepting orders
                 if not self.is_market_active(market):
-                    logger.info(f"Skipping '{market_question}': Market not active or not accepting orders")
+                    logger.info(f"[{idx}] Skipping BTC market '{market_display}': Market not active or not accepting orders")
                     continue
                 
                 active_count += 1
+                logger.debug(f"[{idx}] ✓ Active check passed: '{market_display}'")
                 
                 # Check spread (must be <= MAX_SPREAD_USD)
                 spread = self.get_market_spread(market)
                 if spread is None:
-                    logger.info(f"Skipping '{market_question}': No orderbook data available")
+                    logger.info(f"[{idx}] Skipping BTC market '{market_display}': No orderbook data available")
                     continue
                 
                 if spread > MAX_SPREAD_USD:
                     logger.info(
-                        f"Skipping '{market_question}': Spread ${spread:.4f} > ${MAX_SPREAD_USD} (too wide)"
+                        f"[{idx}] Skipping BTC market '{market_display}': "
+                        f"Spread ${spread:.4f} > ${MAX_SPREAD_USD} (too wide)"
                     )
                     continue
                 
@@ -455,21 +537,23 @@ class MarketScanner:
                 time_remaining = self.get_time_remaining_minutes(market)
                 filtered.append(market)
                 logger.info(
-                    f"✓ VALID BTC 15-min market: '{market_question}' | "
+                    f"[{idx}] ✓✓✓ VALID BTC 15-min market: '{market_display}' | "
                     f"Time: {time_remaining:.1f} mins | Spread: ${spread:.4f} | Volume: ${volume:.2f}"
                 )
                 
             except Exception as e:
-                logger.warning(f"Error filtering market {market.get('id', 'unknown')}: {e}")
+                logger.warning(f"Error filtering market {idx} ({market.get('id', 'unknown')}): {e}")
                 continue
         
-        logger.info(
-            f"Filter summary: {btc_count} BTC markets found, "
-            f"{time_window_count} in time window, "
-            f"{active_count} active, "
-            f"{spread_count} with valid spread, "
-            f"{len(filtered)} VALID markets"
-        )
+        logger.info("=" * 80)
+        logger.info("FILTER SUMMARY:")
+        logger.info(f"  Total markets checked: {len(markets)}")
+        logger.info(f"  BTC markets found: {btc_count}")
+        logger.info(f"  In time window (3-20 mins): {time_window_count}")
+        logger.info(f"  Active and accepting orders: {active_count}")
+        logger.info(f"  Valid spread (<= ${MAX_SPREAD_USD}): {spread_count}")
+        logger.info(f"  ✓ VALID markets: {len(filtered)}")
+        logger.info("=" * 80)
         
         return filtered
     
@@ -481,16 +565,19 @@ class MarketScanner:
             Best market dictionary (highest volume) or None if no suitable markets found
         """
         try:
-            logger.info("=" * 60)
+            logger.info("=" * 80)
             logger.info("SCANNING FOR BTC 15-MINUTE MARKETS")
-            logger.info("=" * 60)
+            logger.info("=" * 80)
             
             # Log current UTC time for debugging
             now_utc = self.get_utc_now()
             logger.info(f"Current UTC time: {now_utc.isoformat()}")
             
-            # Fetch all markets with pagination
-            all_markets = self.fetch_all_markets_with_pagination(max_markets=500)
+            # Reset first market logging flag
+            self.first_market_logged = False
+            
+            # Fetch all markets with pagination (no limit on return)
+            all_markets = self.fetch_all_markets_with_pagination(max_markets=1000)
             
             if not all_markets:
                 logger.warning("No markets returned from API")
@@ -498,13 +585,13 @@ class MarketScanner:
             
             logger.info(f"Total markets fetched: {len(all_markets)}")
             
-            # Filter to BTC 15-minute markets
+            # Filter to BTC 15-minute markets (processes ALL markets, no slicing)
             btc_markets = self.filter_btc_markets(all_markets)
             
             if not btc_markets:
-                logger.warning("=" * 60)
+                logger.warning("=" * 80)
                 logger.warning("NO VALID BTC 15-MINUTE MARKETS FOUND")
-                logger.warning("=" * 60)
+                logger.warning("=" * 80)
                 return None
             
             # If multiple matches, pick the one with highest volume
@@ -522,15 +609,20 @@ class MarketScanner:
             best_market = btc_markets[0]
             end_time = self.get_market_end_time(best_market)
             time_remaining = self.get_time_remaining_minutes(best_market)
-            market_question = best_market.get("question") or best_market.get("title") or best_market.get("id", "unknown")
+            market_question = (
+                best_market.get("question") or 
+                best_market.get("title") or 
+                best_market.get("slug") or 
+                best_market.get("id", "unknown")
+            )
             
-            logger.info("=" * 60)
+            logger.info("=" * 80)
             logger.info(f"✓ BEST BTC 15-MIN MARKET SELECTED:")
             logger.info(f"  Question: {market_question}")
             logger.info(f"  Market ID: {best_market.get('id', 'unknown')}")
             logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
             logger.info(f"  Volume: ${self.get_market_volume(best_market):.2f}")
-            logger.info("=" * 60)
+            logger.info("=" * 80)
             
             self.last_scan_time = time.time()
             return best_market
