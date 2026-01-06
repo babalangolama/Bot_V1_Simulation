@@ -4,10 +4,15 @@ Main execution loop for the Inventory-Aware Market Maker Bot
 import logging
 import time
 import sys
-from typing import Optional
+from typing import Optional, Dict
 from market_client import MarketClient
 from strategy import Strategy
-from config import STRATEGY_LOOP_INTERVAL_SECONDS, LOG_LEVEL
+from market_scanner import MarketScanner
+from config import (
+    STRATEGY_LOOP_INTERVAL_SECONDS,
+    SCANNER_INTERVAL_SECONDS,
+    LOG_LEVEL
+)
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL.upper()),
@@ -19,26 +24,80 @@ logger = logging.getLogger(__name__)
 class TradingBot:
     """Main bot class that orchestrates the trading strategy"""
     
-    def __init__(self, market_id: str):
-        """
-        Initialize the trading bot
-        
-        Args:
-            market_id: The Polymarket market identifier to trade
-        """
-        self.market_id = market_id
+    def __init__(self):
+        """Initialize the trading bot without requiring a market_id"""
         self.market_client = None
+        self.scanner = None
         self.strategy = None
         self.running = False
+        self.current_market = None
+        self.current_market_id = None  # Base market ID
+        self.yes_token_id = None
+        self.no_token_id = None
+        self.last_scanner_check = 0
         
         try:
             logger.info("Initializing TradingBot...")
             self.market_client = MarketClient()
-            self.strategy = Strategy(self.market_client, market_id)
-            logger.info(f"TradingBot initialized for market: {market_id}")
+            self.scanner = MarketScanner(self.market_client)
+            logger.info("TradingBot initialized (market will be selected automatically)")
         except Exception as e:
             logger.error(f"Failed to initialize TradingBot: {e}")
             raise
+    
+    def has_active_position(self) -> bool:
+        """
+        Check if bot has an active position (any shares)
+        
+        Returns:
+            True if holding any shares, False otherwise
+        """
+        if not self.strategy:
+            return False
+        
+        total_shares = self.strategy.inventory["YES"] + self.strategy.inventory["NO"]
+        return total_shares > 0.01  # Small threshold to account for rounding
+    
+    def switch_market(self, market: Dict) -> bool:
+        """
+        Switch to a new market
+        
+        Args:
+            market: Market dictionary from scanner
+            
+        Returns:
+            True if switch successful, False otherwise
+        """
+        try:
+            # Get token IDs from market
+            yes_token_id, no_token_id = self.scanner.get_market_token_ids(market)
+            
+            if not yes_token_id or not no_token_id:
+                logger.error("Could not extract token IDs from market")
+                return False
+            
+            market_id = market.get("id") or market.get("market_id") or yes_token_id
+            
+            logger.info(f"Switching to market: {market_id}")
+            logger.info(f"YES token: {yes_token_id}, NO token: {no_token_id}")
+            
+            # Initialize strategy with YES token ID (we'll handle both sides)
+            # Note: Strategy currently uses a single market_id, but we track both sides
+            # For now, we'll use the YES token ID as the primary identifier
+            self.strategy = Strategy(self.market_client, yes_token_id)
+            
+            # Store market info
+            self.current_market = market
+            self.current_market_id = market_id
+            self.yes_token_id = yes_token_id
+            self.no_token_id = no_token_id
+            
+            logger.info("Market switch successful")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error switching market: {e}", exc_info=True)
+            return False
     
     def get_entry_price(self, side: str, urgent_rebalance: bool) -> Optional[float]:
         """
@@ -51,9 +110,16 @@ class TradingBot:
         Returns:
             Entry price or None if no valid price
         """
-        best_bid_ask = self.market_client.get_best_bid_ask(self.market_id)
+        # Use appropriate token ID based on side
+        token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
+        
+        if not token_id:
+            logger.error(f"No token ID available for side: {side}")
+            return None
+        
+        best_bid_ask = self.market_client.get_best_bid_ask(token_id)
         if not best_bid_ask:
-            logger.warning("Could not fetch orderbook")
+            logger.warning(f"Could not fetch orderbook for {side}")
             return None
         
         best_bid_price, best_bid_size, best_ask_price, best_ask_size = best_bid_ask
@@ -70,9 +136,66 @@ class TradingBot:
         
         return entry_price
     
+    def check_and_update_market(self) -> bool:
+        """
+        Check if we should update the market (every 30 minutes)
+        Only switch if we don't have an active position
+        
+        Returns:
+            True if market was updated, False otherwise
+        """
+        now = time.time()
+        time_since_last_check = now - self.last_scanner_check
+        
+        # Check every SCANNER_INTERVAL_SECONDS
+        if time_since_last_check < SCANNER_INTERVAL_SECONDS:
+            return False
+        
+        # Don't switch if we have an active position
+        if self.has_active_position():
+            logger.info(
+                f"Skipping market switch - active position detected: "
+                f"YES={self.strategy.inventory['YES']:.2f}, "
+                f"NO={self.strategy.inventory['NO']:.2f}"
+            )
+            self.last_scanner_check = now  # Update timestamp to avoid constant checks
+            return False
+        
+        logger.info("Scanning for new markets...")
+        best_market = self.scanner.get_best_market()
+        
+        if not best_market:
+            logger.warning("No suitable markets found")
+            self.last_scanner_check = now
+            return False
+        
+        # Check if it's a different market
+        new_market_id = best_market.get("id") or best_market.get("market_id")
+        if new_market_id == self.current_market_id:
+            logger.debug("Best market is the same as current market")
+            self.last_scanner_check = now
+            return False
+        
+        # Switch to new market
+        logger.info(f"Found better market: {new_market_id}")
+        success = self.switch_market(best_market)
+        self.last_scanner_check = now
+        return success
+    
     def execute_trading_cycle(self):
         """Execute one cycle of the trading strategy"""
         try:
+            # Ensure we have a market selected
+            if not self.strategy or not self.current_market:
+                logger.warning("No market selected - attempting to find one...")
+                best_market = self.scanner.get_best_market()
+                if best_market:
+                    self.switch_market(best_market)
+                    self.last_scanner_check = time.time()
+                else:
+                    logger.error("No markets available")
+                    return
+            
             # Check if market is too close to end
             if self.strategy.is_market_too_close_to_end():
                 logger.warning("Market too close to end - entering close-only mode")
@@ -116,13 +239,16 @@ class TradingBot:
                 logger.info(f"Trade rejected by pricing model: {side} at {entry_price:.4f}")
                 return
             
+            # Get appropriate token ID for the side
+            token_id = self.yes_token_id if side.upper() == "YES" else self.no_token_id
+            
             # Place order
             logger.info(
                 f"Placing order: {side} {order_size_shares:.2f} shares at {entry_price:.4f}"
             )
             
             result = self.market_client.place_limit_order(
-                self.market_id,
+                token_id,
                 "BUY",
                 entry_price,
                 order_size_shares
@@ -147,18 +273,34 @@ class TradingBot:
         self.running = True
         logger.info("Starting trading bot...")
         
+        # Initial market selection
+        logger.info("Selecting initial market...")
+        best_market = self.scanner.get_best_market()
+        if not best_market:
+            logger.error("No suitable markets found. Exiting.")
+            return
+        
+        self.switch_market(best_market)
+        self.last_scanner_check = time.time()
+        
         try:
             while self.running:
                 try:
+                    # Check if we should update market (every 30 minutes)
+                    self.check_and_update_market()
+                    
+                    # Execute trading cycle
                     self.execute_trading_cycle()
                     
                     # Log current state
-                    imbalance = self.strategy.get_inventory_imbalance()
-                    logger.info(
-                        f"Current state - YES: {self.strategy.inventory['YES']:.2f}, "
-                        f"NO: {self.strategy.inventory['NO']:.2f}, "
-                        f"Imbalance: {imbalance*100:.2f}%"
-                    )
+                    if self.strategy:
+                        imbalance = self.strategy.get_inventory_imbalance()
+                        logger.info(
+                            f"Current state - Market: {self.current_market_id}, "
+                            f"YES: {self.strategy.inventory['YES']:.2f}, "
+                            f"NO: {self.strategy.inventory['NO']:.2f}, "
+                            f"Imbalance: {imbalance*100:.2f}%"
+                        )
                     
                 except KeyboardInterrupt:
                     logger.info("Received interrupt signal - shutting down...")
@@ -184,19 +326,12 @@ class TradingBot:
 
 def main():
     """Main entry point"""
-    # Note: Polymarket uses separate token IDs for YES and NO shares
-    # You may need to provide both token IDs or modify the code to handle both
-    # For now, provide a single token_id (typically the YES token ID)
-    if len(sys.argv) > 1:
-        market_id = sys.argv[1]
-    else:
-        logger.error("Usage: python main.py <token_id>")
-        logger.error("Example: python main.py 0x1234...")
-        logger.error("Note: Provide the token ID for the side you want to trade")
-        sys.exit(1)
+    # Bot now automatically finds markets - no market_id needed
+    logger.info("Starting Inventory-Aware Market Maker Bot")
+    logger.info("Bot will automatically find and trade the best markets")
     
     try:
-        bot = TradingBot(market_id)
+        bot = TradingBot()
         bot.run()
     except KeyboardInterrupt:
         logger.info("Bot interrupted by user")
@@ -207,4 +342,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

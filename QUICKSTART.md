@@ -22,24 +22,26 @@
    POLYMARKET_PASSPHRASE=your_passphrase
    ```
 
-3. **Get Market Token ID**:
-   - Each Polymarket market has separate token IDs for YES and NO shares
-   - You'll need to provide the token ID for the side you want to trade
-   - Example: `0x1234...` for YES shares or `0x5678...` for NO shares
-
-4. **Run the Bot**:
+3. **Run the Bot**:
    ```bash
-   python main.py <token_id>
+   python main.py
    ```
    
-   Example:
-   ```bash
-   python main.py 0x1234567890abcdef1234567890abcdef12345678
-   ```
+   The bot will automatically:
+   - Find the best active markets based on filtering criteria
+   - Select markets with:
+     - Volume > $10,000 (24h)
+     - Spread < $0.05
+     - Expiry > 24 hours away
+     - Preferred categories: Crypto, Politics
+   - Re-scan every 30 minutes
+   - **Important**: Bot will NOT switch markets if you have an active position (holding shares)
 
 ## Important Notes
 
-- **Token IDs**: Polymarket uses separate token IDs for YES and NO shares. The bot currently expects a single token ID. You may need to modify the code to handle both YES and NO token IDs for a complete market-making strategy.
+- **Automatic Market Selection**: The bot automatically finds and trades the best markets. No manual market ID needed!
+- **Market Switching**: The bot re-scans for better markets every 30 minutes, but will NOT switch if you have an active position (to avoid disrupting trades).
+- **Token IDs**: The bot automatically handles both YES and NO token IDs internally.
 
 - **Testing**: Always test with small amounts first! Start with minimum order sizes to verify the bot works correctly.
 

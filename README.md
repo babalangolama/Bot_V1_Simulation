@@ -30,6 +30,12 @@ A sophisticated algorithmic trading bot that implements a delta-neutral market m
    ```bash
    python main.py
    ```
+   
+   The bot will automatically:
+   - Scan for the best markets based on volume, spread, and expiry criteria
+   - Select markets with >$10k volume, tight spreads (<$0.05), and >24h to expiry
+   - Prefer "Crypto" or "Politics" categories
+   - Re-scan every 30 minutes (only switches if no active position)
 
 ## Strategy Overview
 

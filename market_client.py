@@ -255,4 +255,21 @@ class MarketClient:
         except Exception as e:
             logger.error(f"Error fetching market info for {market_id}: {e}")
             return None
+    
+    def get_markets(self, **kwargs) -> List[Dict]:
+        """
+        Get list of active markets from Polymarket
+        
+        Args:
+            **kwargs: Optional filters (e.g., closed, active_only, etc.)
+            
+        Returns:
+            List of market dictionaries
+        """
+        try:
+            markets = self.client.get_markets(**kwargs)
+            return markets
+        except Exception as e:
+            logger.error(f"Error fetching markets: {e}")
+            return []
 
