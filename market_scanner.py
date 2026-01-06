@@ -86,22 +86,10 @@ class MarketScanner:
             logger.info("=" * 80)
             self.first_market_logged = True
         
-        # PRIMARY CHECK: Look for "btc-updown" in market_slug (URL slug pattern)
-        # This is the most reliable identifier (matches URL: btc-updown-15m-...)
-        market_slug = (
-            market.get("market_slug") or 
-            market.get("slug") or 
-            market.get("marketSlug") or
-            ""
-        )
-        market_slug_lower = str(market_slug).lower()
+        # Since we filter by tag_slug='bitcoin', all markets are Bitcoin-related
+        # We just need to check for "Up or Down" in title to identify 15-minute markets
+        # (vs long-term Bitcoin markets)
         
-        if "btc-updown" in market_slug_lower:
-            # Log market_slug for debugging (as requested)
-            logger.info(f"✓ BTC market found by slug: market_slug='{market_slug}'")
-            return (True, f"Slug contains 'btc-updown': {market_slug}")
-        
-        # SECONDARY CHECK: Look for "Bitcoin Up or Down" in question/title
         # Check multiple fields that might contain the market title/question
         search_fields = [
             "question",
@@ -132,15 +120,17 @@ class MarketScanner:
         
         text_lower = text_to_search.lower()
         
-        # Check for "Bitcoin Up or Down" phrase (case insensitive)
-        if "bitcoin up or down" in text_lower or "btc up or down" in text_lower:
+        # Check for "Up or Down" phrase (case insensitive)
+        # This identifies 15-minute markets vs long-term Bitcoin markets
+        if "up or down" in text_lower:
             market_display = market.get("question") or market.get("title") or market.get("slug") or "unknown"
-            logger.debug(f"✓ BTC market found by text: '{market_display}'")
-            return (True, f"'Bitcoin Up or Down' found in: {', '.join(found_fields[:2])}")
+            logger.debug(f"✓ BTC 15-min market found: '{market_display}'")
+            return (True, f"'Up or Down' found in: {', '.join(found_fields[:2])}")
         
-        # No match found
+        # Not a 15-minute market (might be long-term Bitcoin market)
         market_id = market.get("id") or market.get("market_id") or "unknown"
-        return (False, f"No 'btc-updown' slug or 'Bitcoin Up or Down' text found (market_id: {market_id})")
+        market_display = market.get("question") or market.get("title") or "unknown"
+        return (False, f"No 'Up or Down' text found (market: '{market_display}')")
     
     def get_market_end_time(self, market: Dict) -> Optional[datetime]:
         """
@@ -441,8 +431,8 @@ class MarketScanner:
     def fetch_all_markets_with_pagination(self, max_markets: int = 1000) -> List[Dict]:
         """
         Fetch ACTIVE "Bitcoin Up or Down" 15-minute markets using Gamma API
-        Uses URL slug pattern ("btc-updown") for reliable matching
-        Relies on time window (3-20 mins) to filter correct markets
+        Uses tag-based filtering (tag_slug='bitcoin') to physically prevent non-Bitcoin markets
+        Relies on time window (3-20 mins) and "Up or Down" title to filter 15-minute markets
         
         Args:
             max_markets: Maximum number of markets to check (default: 1000)
@@ -450,40 +440,19 @@ class MarketScanner:
         Returns:
             List of active "Bitcoin Up or Down" market dictionaries
         """
-        all_markets = []
-        existing_ids = set()
+        # Strategy: Filter by TAG (category) instead of search query
+        # The API's 'q' parameter is unreliable and returns "Trending" markets
+        # Using tag_slug='bitcoin' physically prevents Movie/Politics/Pop Culture markets
         
-        # Strategy: Search by URL slug pattern (safer than date strings)
-        # Primary: Search for "btc-updown" (matches URL slug: btc-updown-15m-...)
-        # Secondary: Search for "Bitcoin Up or Down" (general phrase)
-        # DO NOT include dates in search query (format mismatch: "Jan" vs "January")
-        
-        search_queries = [
-            "btc-updown",           # Primary: URL slug pattern
-            "Bitcoin Up or Down"    # Secondary: General phrase
-        ]
-        
-        for search_query in search_queries:
-            logger.info(f"Searching Gamma API for: '{search_query}'")
-            markets = self.market_client.get_active_markets_gamma(
-                max_markets=max_markets,
-                search_query=search_query
-            )
-            
-            if markets:
-                logger.info(f"✓ Found {len(markets)} markets with search query '{search_query}'")
-                # Merge results, avoiding duplicates
-                for market in markets:
-                    market_id = market.get("id")
-                    if market_id and market_id not in existing_ids:
-                        all_markets.append(market)
-                        existing_ids.add(market_id)
-            else:
-                logger.warning(f"⚠️  No markets found with search query '{search_query}'")
+        logger.info("Fetching markets with tag_slug='bitcoin' (server-side category filtering)")
+        all_markets = self.market_client.get_active_markets_gamma(
+            max_markets=max_markets,
+            tag_slug="bitcoin"
+        )
         
         logger.info(
-            f"Fetched {len(all_markets)} total 'Up or Down' BTC markets "
-            f"from Gamma API (slug-based search, time window filtering)"
+            f"Fetched {len(all_markets)} Bitcoin markets from Gamma API "
+            f"(tag-based filtering, will filter by 'Up or Down' and time window)"
         )
         return all_markets
     

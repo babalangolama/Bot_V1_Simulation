@@ -483,7 +483,7 @@ class MarketClient:
         from urllib.parse import urlencode
         return urlencode(params)
     
-    def get_active_markets_gamma(self, max_markets: int = 1000, search_query: Optional[str] = None) -> List[Dict]:
+    def get_active_markets_gamma(self, max_markets: int = 1000, tag_slug: Optional[str] = None) -> List[Dict]:
         """
         Fetch ACTIVE markets from Gamma API (gamma-api.polymarket.com)
         This is the correct API for market discovery (CLOB API doesn't support filtering)
@@ -501,8 +501,8 @@ class MarketClient:
         limit = 100  # Gamma API typically returns 100 per page
         page_count = 0
         
-        search_str = f" with search query '{search_query}'" if search_query else ""
-        logger.info(f"Fetching active markets from Gamma API{search_str} (max {max_markets} markets)...")
+        tag_str = f" with tag_slug='{tag_slug}'" if tag_slug else ""
+        logger.info(f"Fetching active markets from Gamma API{tag_str} (max {max_markets} markets)...")
         
         # Try different Gamma API endpoints
         endpoints = [
@@ -521,8 +521,8 @@ class MarketClient:
                     'limit': 1,
                     'offset': 0
                 }
-                if search_query:
-                    test_params['q'] = search_query
+                if tag_slug:
+                    test_params['tag_slug'] = tag_slug
                 
                 response = requests.get(endpoint, params=test_params, timeout=10)
                 if response.status_code == 200:
@@ -549,13 +549,13 @@ class MarketClient:
                     'offset': offset
                 }
                 
-                # CRITICAL: Add search query if provided (server-side filtering)
-                # This MUST be added to params before the request
-                if search_query:
-                    params['q'] = search_query
+                # CRITICAL: Add tag_slug if provided (server-side filtering by category)
+                # This physically prevents the API from sending non-Bitcoin markets
+                if tag_slug:
+                    params['tag_slug'] = tag_slug
                     logger.info(
                         f"Fetching Gamma API page {page_count} "
-                        f"(offset={offset}, limit={limit}, search='{search_query}')..."
+                        f"(offset={offset}, limit={limit}, tag_slug='{tag_slug}')..."
                     )
                 else:
                     logger.debug(f"Fetching Gamma API page {page_count} (offset={offset}, limit={limit})...")
@@ -570,19 +570,17 @@ class MarketClient:
                 response = requests.get(base_url, params=params, timeout=30)
                 response.raise_for_status()
                 
-                # CRITICAL VERIFICATION: Check that search query is actually in the request URL
+                # CRITICAL VERIFICATION: Check that tag_slug is actually in the request URL
                 request_url = str(response.request.url)
-                if search_query:
-                    # URL-encode the search query for comparison (spaces become + or %20)
-                    encoded_query = search_query.replace(" ", "+")
-                    if encoded_query not in request_url and search_query.replace(" ", "%20") not in request_url:
+                if tag_slug:
+                    if f"tag_slug={tag_slug}" not in request_url and f"tag_slug={tag_slug.replace('-', '%2D')}" not in request_url:
                         logger.error(
-                            f"❌ CRITICAL: Search query '{search_query}' NOT found in request URL!"
+                            f"❌ CRITICAL: tag_slug '{tag_slug}' NOT found in request URL!"
                         )
                         logger.error(f"   Request URL: {request_url}")
-                        logger.error(f"   Expected query param: q={encoded_query}")
+                        logger.error(f"   Expected query param: tag_slug={tag_slug}")
                     else:
-                        logger.debug(f"✓ Verified search query is in request URL")
+                        logger.debug(f"✓ Verified tag_slug is in request URL")
                 
                 data = response.json()
                 
