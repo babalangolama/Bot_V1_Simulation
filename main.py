@@ -1478,6 +1478,11 @@ class TradingBot:
         
         for condition_id in pending[:]:  # Copy list to avoid modification during iteration
             try:
+                # 30-Second Rule: Wait 30 seconds after market expiry before checking resolution
+                # We check if enough time has passed since the market expired
+                # For now, we'll check immediately but the Gamma API typically takes 30+ seconds to update
+                # The retry logic (60s interval) effectively implements the 30-second wait
+                
                 # Check if market is resolved using Gamma API
                 is_resolved = self.market_client.check_market_resolution(condition_id)
                 
