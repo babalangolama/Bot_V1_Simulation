@@ -1,6 +1,6 @@
 """
-BTC 15-Minute Market Scanner
-Smart scanner that scrolls through timeline to find current live 15-minute BTC market
+BTC 5-Minute Market Scanner
+Smart scanner that scrolls through timeline to find current live 5-minute BTC market
 Uses requests directly to avoid ClobClient argument errors
 """
 import logging
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class MarketScanner:
-    """Smart scanner for BTC 15-minute price prediction markets"""
+    """Smart scanner for BTC 5-minute price prediction markets"""
     
     def __init__(self, market_client=None):
         """
@@ -256,52 +256,52 @@ class MarketScanner:
         """
         logger.info("=" * 80)
         logger.info("PREDICTIVE SLUG METHOD: Direct market fetch by slug pattern")
-        logger.info("Searching up to 8 hours ahead (ET time alignment)")
+        logger.info("Searching up to 5 hours ahead (ET time alignment)")
         logger.info("=" * 80)
         
         # Step 1: Get STRICT UTC time
         now_utc = self.get_utc_now()
         current_unix_utc = int(now_utc.timestamp())
         
-        # Step 2: Calculate base timestamp (current 15-minute interval start)
-        # Math: (current_unix_utc // 900) * 900
-        base_ts = (current_unix_utc // 900) * 900
+        # Step 2: Calculate base timestamp (current 5-minute interval start)
+        # Math: (current_unix_utc // 300) * 300
+        base_ts = (current_unix_utc // 300) * 300
         
         logger.info(f"Current UTC time: {now_utc.isoformat()}")
         logger.info(f"Current Unix UTC: {current_unix_utc}")
-        logger.info(f"Base timestamp (15m interval): {base_ts}")
+        logger.info(f"Base timestamp (5m interval): {base_ts}")
         
-        # Step 3: Loop through next 32 intervals (8 hours = 32 * 15 minutes)
+        # Step 3: Loop through next 60 intervals (5 hours = 60 * 5 minutes)
         # This accounts for ET time alignment (markets scheduled in ET, not UTC)
         # Example: UTC 15:11 might need to find market at 19:00 UTC (4-hour ET offset)
         # OPTIMIZATION: Return immediately when a valid market is found (stop-on-success)
         
-        for i in range(32):
-            target_ts = base_ts + (i * 900)  # 0, 900, 1800, ... up to 8 hours
-            predicted_slug = f"btc-updown-15m-{target_ts}"
+        for i in range(60):
+            target_ts = base_ts + (i * 300)  # 0, 300, 600, ... up to 5 hours
+            predicted_slug = f"btc-updown-5m-{target_ts}"
             
             # Only log when actually checking (limit logs)
-            logger.debug(f"Checking interval {i+1}/32: {predicted_slug} (timestamp: {target_ts})")
+            logger.debug(f"Checking interval {i+1}/60: {predicted_slug} (timestamp: {target_ts})")
             
             # Step 4: Fetch event by slug
             market = self._fetch_event_by_slug(predicted_slug)
             
             if market:
-                # Step 5: The Filter - Only accept if 0 < time_remaining <= 15.0 minutes
+                # Step 5: The Filter - Only accept if 0 < time_remaining <= 5.0 minutes
                 time_remaining = market.get('time_remaining')
                 
                 if time_remaining is None:
                     logger.debug(f"  Market found but time_remaining is None - skipping")
                     continue
                 
-                # Filter: Market is "Live" if 0 < time_remaining <= 15.0 minutes
-                # (15-minute markets last exactly 15 minutes)
+                # Filter: Market is "Live" if 0 < time_remaining <= 5.0 minutes
+                # (5-minute markets last exactly 5 minutes)
                 if time_remaining <= 0:
                     logger.debug(f"  Market found but expired (time_remaining: {time_remaining:.1f} mins <= 0) - skipping zombie")
                     continue
                 
-                if time_remaining > 15.0:
-                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins > 15.0) - skipping")
+                if time_remaining > 5.0:
+                    logger.debug(f"  Market found but too far in future (time_remaining: {time_remaining:.1f} mins > 5.0) - skipping")
                     continue
                 
                 # Valid market found - RETURN IMMEDIATELY (stop-on-success optimization)
@@ -311,13 +311,13 @@ class MarketScanner:
                 logger.info(f"  Slug: {market['slug']}")
                 logger.info(f"  Time Remaining: {time_remaining:.1f} minutes")
                 logger.info(f"  End Time: {market.get('end_time', 'N/A')}")
-                logger.info(f"  Found at interval {i+1}/32 - stopping search")
+                logger.info(f"  Found at interval {i+1}/60 - stopping search")
                 logger.info("=" * 80)
                 self.last_scan_time = self.get_utc_now()
                 return market
         
         # Step 7: Fallback to limited search only if all slugs fail
-        logger.warning("No valid markets found in 32 intervals - falling back to limited search")
+        logger.warning("No valid markets found in 60 intervals - falling back to limited search")
         return self._fallback_limited_search()
     
     def _fetch_event_by_slug(self, slug: str) -> Optional[Dict]:
@@ -325,7 +325,7 @@ class MarketScanner:
         Directly fetch event by slug from Gamma API
         
         Args:
-            slug: Event slug (e.g., "btc-updown-15m-1767446100")
+            slug: Event slug (e.g., "btc-updown-5m-1767446100")
             
         Returns:
             Normalized market dictionary if found, None otherwise
@@ -397,13 +397,13 @@ class MarketScanner:
             condition_id = target_market.get("conditionId") or target_market.get("condition_id") or market_id
             
             # CRITICAL FIX: Calculate expiry from slug timestamp (Mathematical Expiry)
-            # Gamma API endDateISO fields return "00:00:00" for 15m markets (broken)
-            # For "btc-updown-15m" markets, the source of truth is the timestamp in the slug
-            # Example: slug "btc-updown-15m-1767712500" → start_timestamp = 1767712500
-            # True expiry = start_timestamp + 900 (every 15m market lasts exactly 900 seconds)
+            # Gamma API endDateISO fields return "00:00:00" for 5m markets (broken)
+            # For "btc-updown-5m" markets, the source of truth is the timestamp in the slug
+            # Example: slug "btc-updown-5m-1767712500" → start_timestamp = 1767712500
+            # True expiry = start_timestamp + 300 (every 5m market lasts exactly 300 seconds)
             
             # Extract timestamp from slug
-            # Format: "btc-updown-15m-{timestamp}"
+            # Format: "btc-updown-5m-{timestamp}"
             try:
                 # Split by '-' and get the last part (timestamp)
                 slug_parts = slug.split('-')
@@ -413,8 +413,8 @@ class MarketScanner:
                 
                 start_timestamp = int(slug_parts[-1])  # Last part is the timestamp
                 
-                # Calculate true expiry: start_timestamp + 900 seconds
-                true_expiry_unix = start_timestamp + 900
+                # Calculate true expiry: start_timestamp + 300 seconds
+                true_expiry_unix = start_timestamp + 300
                 
                 # Convert to UTC datetime
                 end_time = datetime.fromtimestamp(true_expiry_unix, tz=timezone.utc)
@@ -505,12 +505,12 @@ class MarketScanner:
         logger.info("=" * 80)
         
         now_utc = self.get_utc_now()
-        target_window_end = now_utc + timedelta(minutes=15)
+        target_window_end = now_utc + timedelta(minutes=5)
         
         # Very limited search - only check recent markets
         markets_endpoint = "https://gamma-api.polymarket.com/markets"
         params = {
-            "query": "btc-updown-15m",
+            "query": "btc-updown-5m",
             "active": "true",
             "closed": "false",
             "order": "endDate",
@@ -555,8 +555,8 @@ class MarketScanner:
                 slug = normalized["slug"]
                 end_time = normalized["end_time"]
                 
-                # STRICT SLUG FILTER: Must contain "btc-updown-15m"
-                if "btc-updown-15m" not in slug.lower():
+                # STRICT SLUG FILTER: Must contain "btc-updown-5m"
+                if "btc-updown-5m" not in slug.lower():
                     continue
                 
                 # TIME CHECK
@@ -587,7 +587,7 @@ class MarketScanner:
     
     def get_best_market(self) -> Optional[Dict]:
         """
-        Get the best available BTC 15-minute market
+        Get the best available BTC 5-minute market
         Alias for find_live_btc_market for compatibility
         
         Returns:

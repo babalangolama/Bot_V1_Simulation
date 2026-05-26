@@ -39,7 +39,18 @@ ENV/
 *.log
 logs/
 
+# Runtime state files
+pending_redemptions.json
+position_state.json
+virtual_ledger.json
+virtual_trades_analysis.csv
+
+# Backup files
+main_backup.py
+
 # OS
 .DS_Store
 Thumbs.db
+
+
 
